@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">TTEP</string>
+    <string name="title_activity_main">TTEP</string>
+    <string name="package_name">com.techtrooper.ttep</string>
+    <string name="custom_url_scheme">com.techtrooper.ttep</string>
+</resources>

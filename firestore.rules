@@ -1,0 +1,11 @@
+rules_version = '2';
+service cloud.firestore {
+ match /databases/{database}/documents {
+  function signedIn() { return request.auth != null; }
+  function active() { return signedIn() && exists(/databases/$(database)/documents/ttep_users/$(request.auth.uid)) && get(/databases/$(database)/documents/ttep_users/$(request.auth.uid)).data.active == true; }
+  match /ttep_users/{uid} { allow read: if signedIn() && request.auth.uid == uid; allow write: if false; }
+  match /ttep_inboxes/{uid}/items/{id} { allow read: if active() && request.auth.uid == uid; allow write: if false; }
+  // Every other TTEP collection is private to the authenticated callable backend.
+  // IMPORTANT: merge these rules into existing project rules; do not deploy this standalone file to a shared project without review.
+ }
+}

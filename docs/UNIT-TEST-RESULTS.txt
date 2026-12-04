@@ -1,0 +1,58 @@
+TAP version 13
+# Subtest: randomization preserves correct answer mapping
+ok 1 - randomization preserves correct answer mapping
+  ---
+  duration_ms: 4.260056
+  type: 'test'
+  ...
+# Subtest: disabling randomization preserves order
+ok 2 - disabling randomization preserves order
+  ---
+  duration_ms: 0.823719
+  type: 'test'
+  ...
+# Subtest: negative marks and unanswered count
+ok 3 - negative marks and unanswered count
+  ---
+  duration_ms: 0.233116
+  type: 'test'
+  ...
+# Subtest: answer zero counts as attempted
+ok 4 - answer zero counts as attempted
+  ---
+  duration_ms: 0.281868
+  type: 'test'
+  ...
+# Subtest: student paper strips all answer keys
+ok 5 - student paper strips all answer keys
+  ---
+  duration_ms: 0.784842
+  type: 'test'
+  ...
+# Subtest: attempt ID unique per student and exam, deterministic
+ok 6 - attempt ID unique per student and exam, deterministic
+  ---
+  duration_ms: 1.082816
+  type: 'test'
+  ...
+# Subtest: faculty eligibility rejects other departments and colleges
+ok 7 - faculty eligibility rejects other departments and colleges
+  ---
+  duration_ms: 0.145181
+  type: 'test'
+  ...
+# Subtest: shuffling does not mutate source
+ok 8 - shuffling does not mutate source
+  ---
+  duration_ms: 0.237114
+  type: 'test'
+  ...
+1..8
+# tests 8
+# suites 0
+# pass 8
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 169.489656
