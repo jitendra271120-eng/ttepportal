@@ -1,0 +1,25 @@
+# TTEP update — responsive action icons and Android device notifications
+
+## Changes
+- Shared accessible, fixed 44 x 44 CSS pixel pencil/trash buttons in institutional masters, user management, academic masters, question bank and draft exam management. Existing callbacks, disabled states and delete confirmation are preserved. No new delete privileges were added.
+- Action table cells no longer split labels or squeeze icons. Narrow tables scroll horizontally if necessary.
+- Android Firebase readiness check, sign-in registration, runtime notification permission, token refresh while the app is running and logout cleanup. Notification taps route to the inbox unless on an exam route.
+- Android FCM notification channel with sound/vibration and a monochrome status icon. Existing generic device notification content is deliberately retained for lock-screen privacy; actual announcement details are in the authenticated inbox. Normal priority announcements may be delayed by Android power management; urgent messages use high priority.
+- Native foreground banners are disabled to avoid disturbing exam security; the existing in-app announcements continue to work. A force-stopped app generally will not receive FCM until reopened. Google Play services, connectivity, permission and Android/OEM settings affect delivery.
+
+## Deploy in order
+1. Back up your current web and Android repositories. Merge this `TTEP` folder into your existing web repository; keep your existing `.env` and Vercel environment variables. For a new local checkout, copy `.env.example` to `.env` and use your existing values. Generated dependencies and build output are omitted.
+2. From the web project root run `npm ci`, `npm test`, `npm run build`. Push to the existing GitHub repository to trigger Vercel. The currently installed live-URL shell will pick up icon changes after deployment/reload, without a new APK.
+3. Deploy the existing callable backend with the notification payload update: `cd functions`, `npm ci`, `cd ..`, `firebase deploy --only functions:ttepApi --project universal-9b6da`. If the Firebase CLI is not installed, use `npx firebase-tools deploy --only functions:ttepApi --project universal-9b6da` from the project root after authentication. No Firestore collection migration or rules change is needed.
+4. In Firebase Console > project universal-9b6da > Project settings > Your apps, register or select Android package `com.techtrooper.ttep`. Download the actual Android `google-services.json`. Do not use the web config or a service-account private key.
+5. Merge the separate `TTEP-Android` ZIP into the existing live shell GitHub repo, including `.github`, `android-overrides` and `scripts`. In GitHub Settings > Secrets and variables > Actions > New repository secret, set `GOOGLE_SERVICES_JSON` to the full downloaded JSON. For a local build put the file in the Android shell root. The workflow now fails clearly without this config rather than producing a non-push APK.
+6. Push the Android repository and run Actions > Build TTEP Android APK. Download TTEP-APK artifact. Install APK and sign in, then grant Android notification permission. Debug signing may differ between workflow runs, requiring uninstall/reinstall; use consistent release signing for distribution. The live shell is the intended Android build. The bundled Capacitor Android folder in the web source also has the readiness plugin and notification metadata; if building that folder instead, place the same JSON in `android/app/`, run `npm run cap:sync`, then build with Android Studio. Do not build using both projects interchangeably without verifying signing and configuration.
+
+## Test after deployment
+- In a student/faculty account, verify notification registration in the inbox (manual Enable device notifications action can retry), and confirm a matching document in Firestore `ttep_device_tokens` with platform android and the appropriate UID. Do not share token values.
+- In a different authorized admin account, publish an announcement targeting that recipient. Sender is excluded by existing server targeting. Confirm the send response reports registered devices accepted by FCM; this does not prove delivery.
+- Minimize/close normally (not force-stop) and lock the test phone. Confirm the native notification and tap to open the inbox. Test when app is foregrounded and during exam flow separately. Verify no unexpected exam navigation or permission prompts while answering.
+- Verify edit/delete buttons at 320–430px, desktop, dark mode and relevant roles. Ensure delete confirmation remains intact. Verify existing exam and grading workflows.
+
+## Verification and limitations
+The original eight engine tests pass, JSX/JS source parses, and manifest/JSON syntax is checked. Full Vite build could not be run in this environment: uploaded node_modules were Windows-specific and npm registry DNS was unavailable. Native APK not compiled, no Firebase credentials for the Android app provided, and no Vercel/Firebase/GitHub deployments or live device tests performed. Complete the deployment and device test above before distributing to students.
