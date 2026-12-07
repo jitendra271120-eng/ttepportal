@@ -81,8 +81,34 @@ export async function enablePush(){
   const vapidKey=import.meta.env.VITE_FIREBASE_VAPID_KEY;
   if(!vapidKey)throw Error('Set VITE_FIREBASE_VAPID_KEY first.');
   if(await Notification.requestPermission()!=='granted')throw Error('Notification permission denied.');
-  const serviceWorkerRegistration=await navigator.serviceWorker.register('/firebase-messaging-sw.js');
-  const t=await getToken(getMessaging(app),{vapidKey,serviceWorkerRegistration});
+  
+const serviceWorkerRegistration =
+    await navigator.serviceWorker.register(
+        '/firebase-messaging-sw.js',
+        { scope: '/' }
+    );
+
+// Wait until the Service Worker is activated.
+for (let i = 0; i < 100; i++) {
+    if (serviceWorkerRegistration.active?.state === 'activated') {
+        break;
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 200));
+}
+
+if (serviceWorkerRegistration.active?.state !== 'activated') {
+    throw new Error(
+        'Service Worker activation failed. Refresh the page and try again.'
+    );
+}
+
+// Generate Firebase notification token.
+const t = await getToken(getMessaging(app), {
+    vapidKey,
+    serviceWorkerRegistration
+});
+
   await api('token',{token:t,platform:'web'});
   localStorage.setItem('ttep_push_token',t);
 }
