@@ -1,7 +1,96 @@
 import React,{useState,useEffect,useCallback} from 'react';import {Routes,Route,NavLink,Link,Navigate,useLocation,useNavigate} from 'react-router-dom';import {onAuthStateChanged,signInWithEmailAndPassword,signOut,sendPasswordResetEmail} from 'firebase/auth';import {doc,onSnapshot} from 'firebase/firestore';import {LayoutDashboard,Building2,Building,Layers,Users,UserRoundCog,BookOpen,CalendarDays,ClipboardList,FileQuestion,FilePlus,Activity,ChartNoAxesCombined,Bell,LogOut,Menu,X,ShieldCheck,GraduationCap,FileText,Sun,Moon,ChevronRight,History} from 'lucide-react';import {auth,db} from './firebase';import {disablePush,autoEnablePush,isAndroid} from './push';import {PushNotifications} from '@capacitor/push-notifications';import {Page,Field,Stat,ErrorText,useList,useData,Status,fmt} from './ui';import {Masters,Users as UserManagement,Logs} from './admin';import {Academics,Students,Questions,Exams,Monitoring,Results,Malpractice} from './faculty';import {StudentExams,StudentResults,ExamRoom} from './student';import {useInbox,Inbox,NotificationPopup,SendNotifications} from './notifications';
 const menu={superadmin:[['Overview',[['','Dashboard',LayoutDashboard]]],['Institution',[['colleges','Manage Colleges',Building2],['departments','Manage Departments',Building],['semesters','Manage Semesters',Layers]]],['User management',[['faculty','Manage Faculty',UserRoundCog],['students','Manage Students',Users]]],['General',[['send','Send Notifications',Bell],['logs','Activity Logs',History],['notifications','Inbox',Bell],['profile','My Profile',Users]]]],faculty:[['Overview',[['','Dashboard',LayoutDashboard]]],['Academic workspace',[['courses','My Courses',GraduationCap],['subjects','My Subjects',BookOpen],['sessions','Exam Sessions',CalendarDays],['students','My Students',Users]]],['Examinations',[['questions','Question Bank & Import',FileQuestion],['create','Create Exam',FilePlus],['exams','Manage Exams',ClipboardList],['monitor','Live Monitoring',Activity]]],['Reports',[['attendance','Exam Attendance',Users],['results','Results & Analytics',ChartNoAxesCombined],['malpractice','Malpractice Reports',ShieldCheck]]],['General',[['send','Send Notifications',Bell],['notifications','Inbox',Bell],['profile','My Profile',Users]]]],student:[['Overview',[['','Dashboard',LayoutDashboard]]],['Examinations',[['upcoming','Upcoming Exams',CalendarDays],['available','Available Exams',ClipboardList],['history','Exam History',History]]],['Performance',[['results','My Results & Report Cards',ChartNoAxesCombined]]],['General',[['notifications','Notifications',Bell],['profile','My Profile',Users]]]]};
 const roleLabel={superadmin:'Super Admin',faculty:'Faculty',student:'Student'};
-function Login(){const [email,E]=useState(''),[password,P]=useState(''),[error,Err]=useState(''),[busy,B]=useState(false),[message,M]=useState('');return <div className="login"><div className="login-brand"><img src="/logo.svg" width="72"/><span className="eyebrow">COLLEGE EXAMINATION PLATFORM</span><h1>Examinations.<br/>Simplified.</h1><p>One secure platform for institutions, educators and students.</p><div className="login-features"><span><ShieldCheck/> Secure examination workflow</span><span><Users/> Independent faculty workspaces</span><span><Bell/> Targeted announcements</span></div></div><div className="login-area"><div className="login-card"><img src="/logo.svg" width="52"/><h1>Welcome to TTEP</h1><p>Sign in using your registered college account.</p><form onSubmit={async e=>{e.preventDefault();B(true);Err('');M('');try{await signInWithEmailAndPassword(auth,email.trim(),password)}catch{Err('Unable to sign in. Check your email and password.')}finally{B(false)}}}><ErrorText error={error}/>{message&&<div className="success">{message}</div>}<Field label="Email address" type="email" autoComplete="email" required value={email} onChange={e=>E(e.target.value)}/><Field label="Password" type="password" autoComplete="current-password" required value={password} onChange={e=>P(e.target.value)}/><button disabled={busy}>{busy?'Signing in…':'Sign in'}</button><button type="button" className="text-button" disabled={busy} onClick={async()=>{Err('');M('');if(!email){Err('Enter your registered email first.');return;}try{await sendPasswordResetEmail(auth,email.trim());M('If eligible, a reset email has been requested.')}catch{Err('Could not request reset. Check your email.')}}}>Forgot password?</button></form><small>Techtrooper Exam Portal · TTEP</small></div></div></div>}
+function Login() {
+  const [email,E]=useState(''),[password,P]=useState(''),[error,Err]=useState(''),[busy,B]=useState(false),[message,M]=useState('');
+
+  return (
+    <main className="ttep-login-page">
+      <style>{`
+        .ttep-login-page {
+          min-height: 100vh;
+          min-height: 100dvh;
+          display: grid;
+          place-items: center;
+          padding: 24px 18px;
+          padding: max(24px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+          background: radial-gradient(ellipse at 50% 0%, var(--primary-soft, #efedff), transparent 65%), var(--bg, #f5f6fb);
+          color: var(--text, #24283e);
+        }
+        .ttep-login-page .ttep-login-wrap {
+          width: min(100%, 420px);
+          display: grid;
+          gap: 20px;
+        }
+        .ttep-login-page .ttep-login-panel {
+          width: 100%;
+          background: var(--panel, #fff);
+          border: 1px solid var(--border, #e4e7f1);
+          border-radius: 20px;
+          padding: 36px 32px 28px;
+          box-shadow: 0 16px 52px rgba(25, 30, 65, .08);
+        }
+        .ttep-login-page .ttep-login-heading {
+          display: grid;
+          justify-items: center;
+          text-align: center;
+          gap: 8px;
+          margin-bottom: 28px;
+        }
+        .ttep-login-page .ttep-login-heading img { display: block; margin-bottom: 6px; }
+        .ttep-login-page .ttep-login-heading h1 { font-size: 27px; line-height: 1.2; letter-spacing: -.7px; }
+        .ttep-login-page .ttep-login-heading p { font-size: 14px; color: var(--muted, #73798e); line-height: 1.5; }
+        .ttep-login-page .ttep-login-heading .ttep-login-brand-name {
+          font-size: 11px;
+          letter-spacing: 1.15px;
+          text-transform: uppercase;
+          font-weight: 700;
+          color: var(--primary, #5147dc);
+        }
+        .ttep-login-page form { display: grid; gap: 16px; }
+        .ttep-login-page .field { gap: 7px; }
+        .ttep-login-page .field > span { color: var(--text, #24283e); font-size: 13px; font-weight: 600; }
+        .ttep-login-page input { min-height: 48px; font-size: 16px; border-radius: 10px; }
+        .ttep-login-page form > button:not(.text-button) { width: 100%; min-height: 48px; border-radius: 10px; margin-top: 4px; }
+        .ttep-login-page form > .text-button { justify-self: center; min-height: 40px; padding: 6px 12px; font-size: 13px; }
+        .ttep-login-page .ttep-login-note {
+          display: flex;
+          justify-content: center;
+          align-items: center;
+          gap: 7px;
+          border-top: 1px solid var(--border, #e4e7f1);
+          margin-top: 16px;
+          padding-top: 18px;
+          color: var(--muted, #73798e);
+          font-size: 12px;
+          text-align: center;
+        }
+        .ttep-login-page .ttep-login-note svg { flex-shrink: 0; color: var(--primary, #5147dc); }
+        .ttep-login-page .ttep-login-footer { text-align: center; font-size: 12px; color: var(--muted, #73798e); }
+        @media (max-width: 480px) {
+          .ttep-login-page .ttep-login-panel { padding: 28px 22px 22px; border-radius: 16px; }
+          .ttep-login-page .ttep-login-heading { margin-bottom: 24px; }
+        }
+      `}</style>
+      <div className="ttep-login-wrap">
+        <section className="ttep-login-panel" aria-labelledby="ttep-login-title">
+          <header className="ttep-login-heading">
+            <img src="/logo.svg" width="58" height="58" alt="TTEP logo" />
+            <span className="ttep-login-brand-name">Techtrooper Exam Portal</span>
+            <h1 id="ttep-login-title">Welcome to TTEP</h1>
+            <p>Sign in using your registered college account.</p>
+          </header>
+          <form onSubmit={async e=>{e.preventDefault();B(true);Err('');M('');try{await signInWithEmailAndPassword(auth,email.trim(),password)}catch{Err('Unable to sign in. Check your email and password.')}finally{B(false)}}}><ErrorText error={error}/>{message&&<div className="success">{message}</div>}<Field label="Email address" type="email" autoComplete="email" required value={email} onChange={e=>E(e.target.value)}/><Field label="Password" type="password" autoComplete="current-password" required value={password} onChange={e=>P(e.target.value)}/><button disabled={busy}>{busy?'Signing in…':'Sign in'}</button><button type="button" className="text-button" disabled={busy} onClick={async()=>{Err('');M('');if(!email){Err('Enter your registered email first.');return;}try{await sendPasswordResetEmail(auth,email.trim());M('If eligible, a reset email has been requested.')}catch{Err('Could not request reset. Check your email.')}}}>Forgot password?</button></form>
+          <div className="ttep-login-note">
+            <ShieldCheck size={15} aria-hidden="true" />
+            <span>For registered faculty, students and administrators</span>
+          </div>
+        </section>
+        <footer className="ttep-login-footer">TTEP · College Examination Platform</footer>
+      </div>
+    </main>
+  );
+}
 function AdminDashboard({user}){const c=useList('colleges'),d=useList('departments'),s=useList('semesters'),u=useList('users');return <Page title="Institution Dashboard" subtitle={`Welcome, ${user.name}. Manage institutional records and user access.`}><ErrorText error={c.error||d.error||s.error||u.error}/><div className="stats"><Stat label="Colleges" value={c.data.length} icon={Building2}/><Stat label="Departments" value={d.data.length} icon={Building}/><Stat label="Faculty" value={u.data.filter(x=>x.role==='faculty').length} icon={UserRoundCog}/><Stat label="Students" value={u.data.filter(x=>x.role==='student').length} icon={Users}/></div><div className="dash-grid"><div className="panel"><h2>Institution overview</h2>{d.data.length===0?<p className="muted">Create a college and department to begin.</p>:d.data.map(x=>{const n=u.data.filter(a=>a.role==='student'&&a.departmentId===x.id).length,total=Math.max(1,u.data.filter(a=>a.role==='student').length);return <div key={x.id} className="chart-row"><div><span>{x.name}</span><strong>{n} students</strong></div><div className="progress"><span style={{width:`${n/total*100}%`}}/></div></div>})}</div><div className="panel"><h2>Quick actions</h2>{[['colleges','Add college'],['departments','Add department'],['semesters','Add semester'],['faculty','Register faculty'],['students','Register students']].map(([p,t])=><Link className="quick" key={p} to={'/'+p}>{t}<ChevronRight size={18}/></Link>)}</div></div></Page>}
 function FacultyDashboard({user}){const sub=useList('subjects'),ex=useList('exams'),s=useList('students'),c=useList('courses');return <Page title="Faculty Dashboard" subtitle={`Welcome, ${user.name}. Your private academic workspace.`}><ErrorText error={sub.error||ex.error||s.error||c.error}/><div className="stats"><Stat label="My courses" value={c.data.length} icon={GraduationCap}/><Stat label="My subjects" value={sub.data.length} icon={BookOpen}/><Stat label="My exams" value={ex.data.length} icon={ClipboardList}/><Stat label="Eligible students" value={s.data.length} icon={Users}/></div><div className="dash-grid"><div className="panel"><h2>My examinations</h2>{ex.data.length===0?<p className="muted">Create your first course, subject and exam session.</p>:ex.data.slice(0,8).map(x=><div key={x.id} className="quick"><div><strong>{x.title}</strong><small>{fmt(x.startAt)}</small></div><Status value={x.status}/></div>)}</div><div className="panel"><h2>Quick actions</h2>{[['courses','Create course'],['subjects','Create subject'],['sessions','Create session'],['questions','Add or import MCQs'],['exams','Create examination']].map(([p,t])=><Link className="quick" key={p} to={'/'+p}>{t}<ChevronRight size={18}/></Link>)}</div></div></Page>}
 function StudentDashboard({user}){const s=useData('studentExams'),r=useData('results');return <Page title="Student Dashboard" subtitle={`Welcome, ${user.name}. Your examination space.`}><ErrorText error={s.error||r.error}/><div className="stats"><Stat label="Assigned exams" value={s.data.length} icon={ClipboardList}/><Stat label="Upcoming" value={s.data.filter(x=>x.startAt>Date.now()).length} icon={CalendarDays}/><Stat label="Completed" value={s.data.filter(x=>x.attemptStatus==='submitted').length} icon={ShieldCheck}/><Stat label="Published results" value={r.data.length} icon={ChartNoAxesCombined}/></div><div className="panel hero"><h2>Ready for your next examination?</h2><p>Check assigned examinations and instructions before starting.</p><Link to="/available" className="button">View available exams</Link></div><div className="panel"><h2>Assigned examinations</h2>{s.data.length===0?<p className="muted">No examinations assigned yet.</p>:s.data.slice(0,8).map(x=><div key={x.id} className="quick"><div><strong>{x.title}</strong><small>{fmt(x.startAt)}</small></div><Status value={x.attemptStatus}/></div>)}</div></Page>}
