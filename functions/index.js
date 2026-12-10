@@ -33,8 +33,27 @@ async function userStatus(u,d){
   await audit(u,'userStatus',ref.id);return {ok:true};
 }
 async function updateUser(u,d){
-  role(u,'superadmin');const s=await get('users',d.id);need(s.role!=='superadmin','Cannot modify super admin.');const sc=await scope(d,s.role==='student');const ref=c('users').doc(s.id);
-  await db.runTransaction(async t=>{const fresh=await t.get(ref);need(fresh.exists,'Record not found.','not-found');const p=fresh.data();need(p.role!=='superadmin'&&!p.deletionPending,'Account cannot be edited.','failed-precondition');need(sc.collegeId===p.collegeId&&sc.departmentId===p.departmentId,'College/department are immutable after registration.');t.update(ref,{...sc,name:str(d.name),section:opt(d.section,30),updatedAt:now()});});await audit(u,'updateUser',s.id);return {ok:true};
+  role(u,'superadmin');const ref=c('users').doc(id(d.id));
+  const name=str(d.name),section=opt(d.section,30),collegeId=id(d.collegeId),departmentId=id(d.departmentId);
+  const log=c('activity_logs').doc();
+  await db.runTransaction(async t=>{
+    const fresh=await t.get(ref);need(fresh.exists,'Record not found.','not-found');const p=fresh.data();
+    need(['student','faculty'].includes(p.role)&&!p.deletionPending,'Account cannot be edited.','failed-precondition');
+    // Do not change the college: roll-number uniqueness is scoped to college.
+    need(collegeId===p.collegeId,'College cannot be changed after registration.');
+    const student=p.role==='student',semesterId=student?id(d.semesterId):'';
+    const [college,dept,sem]=await Promise.all([t.get(c('colleges').doc(collegeId)),t.get(c('departments').doc(departmentId)),...(student?[t.get(c('semesters').doc(semesterId))]:[])]);
+    need(college.exists&&college.data().active===true&&dept.exists&&dept.data().active===true&&dept.data().collegeId===collegeId,'Invalid college/department.');
+    if(student)need(sem.exists&&sem.data().active===true&&sem.data().departmentId===departmentId,'Select a valid semester in the new department.');
+    const changed=departmentId!==p.departmentId||semesterId!==(p.semesterId||'');
+    if(student&&changed){
+      const attempts=await t.get(c('exam_attempts').where('studentUid','==',ref.id).where('status','==','active').limit(1));
+      need(attempts.empty,'Student has an active exam. Submit it or wait for expiry before changing department or semester.','failed-precondition');
+    }
+    // Keep the same UID, college, roll lock, ownership and explicit exam assignments.
+    t.update(ref,{collegeId,departmentId,semesterId,name,section,updatedAt:now()});
+    t.create(log,{actorUid:u.uid,actorName:u.name,action:changed?'updateUserScope':'updateUser',target:ref.id,previousDepartmentId:p.departmentId||'',departmentId,previousSemesterId:p.semesterId||'',semesterId,createdAt:now()});
+  });return {ok:true};
 }
 // Permanent account deletion is deliberately student-only. Authentication belongs to the shared Firebase project.
 // Keep the profile inactive until cleanup succeeds so a partial failure can be retried safely.
