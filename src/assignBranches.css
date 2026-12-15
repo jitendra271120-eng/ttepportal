@@ -1,0 +1,12 @@
+.ttep-branch-action{display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+.ttep-branch-dialog{width:min(480px,calc(100% - 32px));max-height:85vh;border:1px solid var(--border,#e3e5ee);border-radius:18px;padding:24px;background:var(--panel,#fff);color:var(--text,#24283e);box-shadow:0 20px 70px #0003;overflow:auto}
+.ttep-branch-dialog::backdrop{background:#17203a66}
+.ttep-branch-dialog header,.ttep-branch-dialog footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.ttep-branch-dialog header h2{margin:0;font-size:20px}
+.ttep-branch-dialog footer{justify-content:flex-end;flex-wrap:wrap}
+.ttep-branch-options{display:grid;gap:8px;max-height:42vh;overflow:auto}
+.ttep-branch-option{display:flex;align-items:center;gap:10px;border:1px solid var(--border,#e3e5ee);border-radius:10px;padding:12px;cursor:pointer}
+.ttep-branch-option input{width:18px;height:18px;flex:none;accent-color:#5142db}
+.ttep-branch-option small{margin-left:auto;opacity:.75}
+.ttep-branch-error{color:#b42318;overflow-wrap:anywhere}
+@media(max-width:600px){.ttep-branch-action span{display:none}.ttep-branch-dialog{padding:16px}}
