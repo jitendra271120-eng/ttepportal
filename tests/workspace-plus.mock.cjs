@@ -98,7 +98,7 @@ const practiceInput={kind:'practice',mode:'objective',departmentId:'bca',semeste
 const codingInput={...practiceInput,kind:'coding',mode:'code',title:'Write a loop',topic:'Python',prompt:'Print the integers 1 to 5.',starter:'for i in range(1, 6):\n    ',rubric:'Print five integers in ascending order.'};
 test('practice catalog is isolated from exam banks, answers are hidden, points cannot be forged or awarded twice',async()=>{
  const {api,data}=setup();data.set('ttep_question_bank/official',{ownerUid:'f',text:'PRIVATE EXAM QUESTION',correct:1});
- const list=await learnCall(api,'s1','learningList',{kind:'practice'});assert.equal(list.challenges.length,10);assert.ok(list.dailyId);assert.ok(list.challenges.every(q=>!('correct' in q)&&!('explanation' in q)));assert.equal(JSON.stringify(list).includes('PRIVATE EXAM QUESTION'),false);
+ const list=await learnCall(api,'s1','learningList',{kind:'practice'});assert.equal(list.challenges.length,250);assert.ok(list.dailyId);assert.ok(list.challenges.every(q=>!('correct' in q)&&!('explanation' in q)));assert.equal(JSON.stringify(list).includes('PRIVATE EXAM QUESTION'),false);
  await assert.rejects(learnCall(api,'s1','learningSubmit',{challengeId:'p-algo-1',selected:null}),/Choose an answer/);
  const bad=await learnCall(api,'s1','learningSubmit',{challengeId:'p-algo-1',selected:0,points:999});assert.equal(bad.status,'retry');assert.equal(bad.points,0);
  const good=await learnCall(api,'s1','learningSubmit',{challengeId:'p-algo-1',selected:2,points:999});assert.equal(good.points,10);assert.equal(good.attempts,2);
@@ -116,7 +116,7 @@ test('faculty practice publication validates scope, hides drafts and prevents fo
 test('learning arena and passport block active exams and unlock after the attempt ends',async()=>{
  const {api,data}=setup();data.set('ttep_exam_attempts/live',{studentUid:'s1',status:'active',deadline:Date.now()+60000});
  for(const [action,payload] of [['learningList',{kind:'practice'}],['learningSubmit',{challengeId:'p-algo-1',selected:2}],['skillPassport',{}]])await assert.rejects(learnCall(api,'s1',action,payload),/active examination/);
- data.set('ttep_exam_attempts/live',{studentUid:'s1',status:'submitted',deadline:Date.now()+60000});assert.equal((await learnCall(api,'s1','learningList',{kind:'practice'})).challenges.length,10);
+ data.set('ttep_exam_attempts/live',{studentUid:'s1',status:'submitted',deadline:Date.now()+60000});assert.equal((await learnCall(api,'s1','learningList',{kind:'practice'})).challenges.length,250);
 });
 test('coding source is saved as text, faculty reviews own batch, revision and acceptance are versioned',async()=>{
  const {api,data}=setup();const {id}=await learnCall(api,'f','learningCreate',codingInput);const r=await learnCall(api,'s1','learningSubmit',{challengeId:id,code:'throw new Error("this must never run")'});assert.equal(r.status,'submitted');assert.equal(r.points,0);
@@ -144,4 +144,26 @@ test('faculty insights and institution control centre enforce roles and aggregat
  const info=await learnCall(api,'f','facultyInsights');assert.equal(info.publishedChallenges,1);assert.equal(info.learningCompletions,1);assert.equal(info.average,80);assert.equal(info.eligible,3);
  await assert.rejects(learnCall(api,'s1','facultyInsights'),/Access denied/);await assert.rejects(learnCall(api,'f','controlCentre'),/Access denied/);const admin=await learnCall(api,'a','controlCentre');assert.equal(admin.stats.learningCompletions,1);assert.equal(admin.stats.students,4);assert.equal(admin.departments.find(x=>x.id==='bca').students,2);assert.equal(JSON.stringify(admin).includes('s1@example.test'),false);assert.equal(admin.departments.find(x=>x.id==='bca').average,null);
  data.set('ttep_exams/ex',{...data.get('ttep_exams/ex'),resultsPublished:true});data.delete('ttep_results/foreign');const released=await learnCall(api,'a','controlCentre');assert.equal(released.departments.find(x=>x.id==='bca').average,80);
+});
+
+test('expanded student arenas return all 250 public questions and include faculty-published challenges only for matching batches',async()=>{
+ const {api}=setup();
+ for(const kind of ['practice','coding']){
+  const list=await learnCall(api,'s1','learningList',{kind});assert.equal(list.challenges.length,250);assert.ok(list.challenges.every(q=>!('correct' in q)&&!('explanation' in q)));assert.ok(list.challenges.some(q=>q.id===list.dailyId));
+  const {id}=await learnCall(api,'f','learningCreate',{...practiceInput,kind,published:true});
+  const target=await learnCall(api,'s1','learningList',{kind});assert.equal(target.challenges.length,251);assert.equal(target.challenges.find(q=>q.id===id).builtin,undefined);
+  assert.equal((await learnCall(api,'s3','learningList',{kind})).challenges.some(q=>q.id===id),false);
+  await assert.rejects(learnCall(api,'foreign','learningList',{kind}),/institution or semester is inactive/);
+  await learnCall(api,'f','learningVisibility',{id,published:false});assert.equal((await learnCall(api,'s1','learningList',{kind})).challenges.length,250);
+ }
+ const {id}=await learnCall(api,'f','learningCreate',codingInput);const list=await learnCall(api,'s1','learningList',{kind:'coding'});assert.equal(list.challenges.find(q=>q.id===id).mode,'code');
+});
+test('new library questions are graded by the server and reward points once',async()=>{
+ const {api}=setup();for(const [kind,id,answer,points] of [['practice','lib-practice-001','stdio.h',10],['coding','lib-coding-001','2',20],['coding','lib-coding-241','Book',20]]){
+  const q=(await learnCall(api,'s1','learningList',{kind})).challenges.find(q=>q.id===id),selected=q.options.indexOf(answer);assert.notEqual(selected,-1);
+  const bad=await learnCall(api,'s1','learningSubmit',{challengeId:id,selected:(selected+1)%4});assert.equal(bad.points,0);assert.equal(bad.status,'retry');
+  const good=await learnCall(api,'s1','learningSubmit',{challengeId:id,selected});assert.equal(good.points,points);assert.equal(good.status,'completed');
+  assert.equal((await learnCall(api,'s1','learningSubmit',{challengeId:id,selected})).attempts,2);
+ }
+ assert.equal((await learnCall(api,'s1','learningSummary')).points,50);
 });
