@@ -1,6 +1,20 @@
-import React,{useState,useEffect,useCallback} from 'react';import {api} from './firebase';import {Search,RefreshCw,X,Plus,Pencil,Trash2} from 'lucide-react';
+import React,{useState,useEffect,useCallback,useRef} from 'react';import {api} from './firebase';import {Search,RefreshCw,X,Plus,Pencil,Trash2} from 'lucide-react';
 export const fmt=t=>t?new Date(t).toLocaleString('en-IN',{dateStyle:'medium',timeStyle:'short'}):'—';export const localTime=t=>{const x=new Date(t);if(!Number.isFinite(x.getTime()))return '';return new Date(x.getTime()-x.getTimezoneOffset()*60000).toISOString().slice(0,16)};
-export function useData(action,payload={},enabled=true){const key=JSON.stringify(payload);const [data,setData]=useState([]),[loading,setLoading]=useState(true),[error,setError]=useState('');const reload=useCallback(async()=>{if(!enabled){setData([]);setLoading(false);return;}setLoading(true);setError('');try{const r=await api(action,JSON.parse(key));setData(r);}catch(e){setError(e.message);}finally{setLoading(false);}},[action,key,enabled]);useEffect(()=>{reload();},[reload]);return {data,loading,error,reload};}
+export function useData(action,payload={},enabled=true){
+ const key=JSON.stringify(payload), requestKey=JSON.stringify([action,key,enabled]);
+ const [state,update]=useState({key:null,data:[],loading:true,error:''});
+ const sequence=useRef(0);
+ const reload=useCallback(async()=>{
+  const token=++sequence.current;
+  if(!enabled){update({key:requestKey,data:[],loading:false,error:''});return;}
+  update(old=>({key:requestKey,data:old.key===requestKey?old.data:[],loading:true,error:''}));
+  try{const data=await api(action,JSON.parse(key));if(token===sequence.current)update({key:requestKey,data,loading:false,error:''});}
+  catch(e){if(token===sequence.current)update({key:requestKey,data:[],loading:false,error:e.message||String(e)});}
+ },[action,key,enabled,requestKey]);
+ useEffect(()=>{reload();return()=>{sequence.current++;};},[reload]);
+ const current=state.key===requestKey?state:{data:[],loading:enabled,error:''};
+ return {data:enabled?current.data:[],loading:enabled&&current.loading,error:enabled?current.error:'',reload};
+}
 export const useList=(kind)=>useData('list',{kind});
 export function Page({title,subtitle,action,children}){return <section><header className="page-title"><div><h1>{title}</h1><p>{subtitle}</p></div>{action}</header>{children}</section>}
 export function Field({label,children,...props}){return <label className="field"><span>{label}</span>{children||<input {...props}/>}</label>}

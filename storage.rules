@@ -1,0 +1,18 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // MERGE this TTEP match and helper functions into the existing shared project's rules.
+    function ttepSignedIn() { return request.auth != null; }
+    function ttepProfile() { return firestore.get(/databases/(default)/documents/ttep_users/$(request.auth.uid)).data; }
+    function ttepActive() { return ttepSignedIn() && firestore.exists(/databases/(default)/documents/ttep_users/$(request.auth.uid)) && ttepProfile().active == true && ttepProfile().get('deletionPending',false) == false && ttepProfile().get('mustChangePassword',false) == false; }
+    function ttepPost(id) { return firestore.get(/databases/(default)/documents/ttep_resources/$(id)).data; }
+    function ttepOwner(p, owner) { return request.auth.uid == owner && p.ownerUid == owner && ((p.type == 'app' && ttepProfile().role == 'superadmin') || (p.type != 'app' && ttepProfile().role == 'faculty')); }
+    function ttepCanRead(p,owner) { return p.ownerUid == owner && (ttepOwner(p,owner) || (p.status == 'published' && ((p.type == 'app' && ttepProfile().role in ['faculty','student']) || (p.type != 'app' && ttepProfile().role == 'student' && request.auth.uid in p.recipientUids && p.collegeId == ttepProfile().collegeId && p.departmentId == ttepProfile().departmentId && (p.semesterId == '' || p.semesterId == ttepProfile().semesterId))))); }
+    match /ttep_uploads/{owner}/{postId}/file {
+      allow get: if ttepActive() && firestore.exists(/databases/(default)/documents/ttep_resources/$(postId)) && ttepCanRead(ttepPost(postId),owner);
+      allow create: if ttepActive() && firestore.exists(/databases/(default)/documents/ttep_resources/$(postId)) && ttepOwner(ttepPost(postId),owner) && ttepPost(postId).status == 'draft' && ttepPost(postId).filePath == 'ttep_uploads/' + owner + '/' + postId + '/file' && request.resource.size > 0 && request.resource.size <= ttepPost(postId).maxBytes && request.resource.contentType == ttepPost(postId).contentType;
+      allow update, delete, list: if false;
+    }
+    // All unrelated paths are denied in this standalone example. Preserve existing unrelated rules when merging.
+  }
+}

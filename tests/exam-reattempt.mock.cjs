@@ -9,7 +9,7 @@ function setup({released=false,key=false,history=false}={}){
  const ap='ttep_exam_attempts/'+engine.attemptId('e','s1');
  const assign=uid=>'ttep_exam_assignments/'+engine.attemptId('e',uid);
  put('ttep_exams/e',exam);put('ttep_exam_papers/e',{ownerUid:'f',paper:[question('q1')]});
- put('ttep_subjects/sub',{ownerUid:'f',active:true,name:'Subject',code:'S',semesterId:'sem'});put('ttep_exam_sessions/ses',{ownerUid:'f',active:true,name:'Session'});
+ put('ttep_subjects/sub',{ownerUid:'f',active:true,collegeId:'c',departmentId:'d',courseId:'course',name:'Subject',code:'S',semesterId:'sem'});put('ttep_exam_sessions/ses',{ownerUid:'f',active:true,collegeId:'c',departmentId:'d',name:'Session'});
  for(const uid of students)put('ttep_users/'+uid,{name:uid,role:'student',active:true,collegeId:'c',departmentId:'d',semesterId:'sem'});
  for(const q of ['q1','q2']){put('ttep_question_bank/'+q,{ownerUid:'f',subjectId:'sub',text:'Question '+q,options:['a','b','c','d']});put('ttep_answer_keys/'+q,{correct:0,explanation:''});}
  for(const uid of ['s1','s2'])put(assign(uid),{examId:'e',studentUid:uid,ownerUid:'f'});

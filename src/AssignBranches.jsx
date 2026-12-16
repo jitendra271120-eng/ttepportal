@@ -12,7 +12,7 @@ export default function AssignBranches({ faculty, departments = [], onSave, onSa
   const [error, setError] = useState('');
   const dialog = useRef(null);
   const primary = faculty.departmentId;
-  const options = departments.filter(d => d.collegeId === faculty.collegeId && d.id);
+  const options = departments.filter(d => d.collegeId === faculty.collegeId && d.active === true && d.id);
   const availableIds = new Set(options.map(d => d.id));
   const start = () => {
     const existing = Array.isArray(faculty.departmentIds) ? faculty.departmentIds : [];

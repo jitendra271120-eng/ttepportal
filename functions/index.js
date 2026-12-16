@@ -155,6 +155,7 @@ const cleanUser = u => ({
     role: u.role,
     active: u.active,
     deletionPending: u.deletionPending === true,
+    mustChangePassword: u.mustChangePassword === true,
     collegeId: u.collegeId || '',
     departmentId: u.departmentId || '',
 
@@ -345,6 +346,7 @@ async function createUser(u, d) {
                     email,
                     role: userRole,
                     active: true,
+                    mustChangePassword: true,
 
                     ...sc,
 
@@ -382,6 +384,7 @@ async function createUser(u, d) {
     }
 
     await audit(u, 'createUser', rec.uid);
+    await queueEmailSafe('account:'+rec.uid,[{id:rec.uid,email}],'Your TTEP account is ready');
 
     return {
         id: rec.uid
@@ -913,6 +916,13 @@ async function deleteStudent(u, d) {
             c('inboxes').doc(uid)
         );
 
+        // Remove private practice receipts and submitted source text; official exams remain.
+        for (;;) {
+            const snap=await c('learning_attempts').where('studentUid','==',uid).limit(400).get();
+            if(snap.empty)break;
+            const batch=db.batch();for(const item of snap.docs)batch.delete(item.ref);await batch.commit();
+        }
+
         const assignments = await c('exam_assignments')
             .where('studentUid', '==', uid)
             .get();
@@ -979,6 +989,7 @@ async function deleteStudent(u, d) {
             }
 
             t.delete(ref);
+            t.delete(c('personal_profiles').doc(uid));
 
             t.create(log, {
                 actorUid: u.uid,
@@ -1094,113 +1105,55 @@ async function master(u, d) {
    MULTIPLE DEPARTMENT SUPPORT
 ===================================================== */
 
-async function academic(u, d) {
-
-    role(u, 'faculty');
-
-    const name = d.kind;
-
-    need(
-        [
-            'courses',
-            'subjects',
-            'exam_sessions'
-        ].includes(name),
-        'Unknown academic record.'
-    );
-
-    const previous = d.id
-        ? await owned(name, d.id, u)
-        : null;
-
-    let departmentId =
-        previous?.departmentId ||
-        d.departmentId ||
-        u.departmentId;
-
-    let subjectFields = {};
-
-    if (name === 'subjects') {
-
-        const course = await owned(
-            'courses',
-            d.courseId,
-            u
-        );
-
-        const sem = await get(
-            'semesters',
-            d.semesterId
-        );
-
-        departmentId = sem.departmentId;
-
-        need(
-            course.active &&
-            course.collegeId === u.collegeId &&
-            facultyScope(u, course.departmentId) &&
-            sem.active &&
-            facultyScope(u, departmentId),
-            'Invalid course or semester.'
-        );
-
-        need(
-            !previous ||
-            previous.departmentId === departmentId,
-            'Cannot move an existing subject to another department.'
-        );
-
-        subjectFields = {
-            courseId: course.id,
-            semesterId: sem.id,
-            code: str(d.code, 40)
-        };
+// Academic scope is validated on the server; dropdowns are not access controls.
+async function academic(u,d){
+    role(u,'faculty');
+    const name=d.kind;
+    need(['courses','subjects','exam_sessions'].includes(name),'Unknown academic record.');
+    const previous=d.id?await owned(name,d.id,u):null;
+    const departmentId=id(d.departmentId||previous?.departmentId||u.departmentId);
+    need(!previous||previous.departmentId===departmentId,'Cannot move an existing academic record to another department.');
+    need(facultyScope(u,departmentId),'Department not assigned to you.','permission-denied');
+    const dept=await get('departments',departmentId);
+    need(dept.active===true&&dept.collegeId===u.collegeId,'Invalid department.');
+    const data={name:str(d.name),ownerUid:u.uid,collegeId:u.collegeId,departmentId,active:d.active!==false};
+    if(name==='exam_sessions'&&previous&&!previous.courseId&&!d.courseId&&!d.semesterId){
+        // Retain old department-wide sessions without inventing historical relationships.
+        data.academicYear=str(d.academicYear,30);data.description=opt(d.description);
+        return {id:await save(name,d.id,data)};
     }
-
-    need(
-        facultyScope(u, departmentId),
-        'Department not assigned to you.',
-        'permission-denied'
-    );
-
-    const dept = await get(
-        'departments',
-        departmentId
-    );
-
-    need(
-        dept.active &&
-        dept.collegeId === u.collegeId,
-        'Invalid department.'
-    );
-
-    let data = {
-        name: str(d.name),
-        ownerUid: u.uid,
-        collegeId: u.collegeId,
-        departmentId,
-        active: d.active !== false,
-        ...subjectFields
-    };
-
-    if (name === 'exam_sessions') {
-
-        data = {
-            ...data,
-            academicYear: str(d.academicYear, 30),
-            description: opt(d.description)
-        };
+    if(name==='subjects'||name==='exam_sessions'){
+        const course=await owned('courses',d.courseId,u);
+        const sem=await get('semesters',d.semesterId);
+        need((course.active||previous?.courseId===course.id)&&course.collegeId===u.collegeId&&course.departmentId===departmentId,'Course must belong to the selected department.');
+        need(sem.active===true&&sem.departmentId===departmentId&&(!sem.collegeId||sem.collegeId===u.collegeId),'Semester must belong to the selected department.');
+        data.courseId=course.id;data.semesterId=sem.id;
+        if(name==='subjects'){
+            // Do not change academic scope after exams reference a subject.
+            if(previous&&(previous.courseId!==course.id||previous.semesterId!==sem.id)){
+                const refs=await c('exams').where('subjectId','==',previous.id).limit(1).get();
+                need(refs.empty,'Subject already has examinations. Create a new subject instead of moving its course or semester.','failed-precondition');
+            }
+            data.code=str(d.code,40);
+        }else{
+            need(!previous?.courseId||previous.courseId===course.id,'An existing linked session cannot change course.');
+            need(!previous?.semesterId||previous.semesterId===sem.id,'An existing linked session cannot change semester.');
+            if(previous&&!previous.courseId){
+                const exams=rows(await c('exams').where('sessionId','==',previous.id).get());
+                const subjectIds=[...new Set(exams.map(e=>e.subjectId).filter(Boolean))];
+                const subjects=subjectIds.length?await db.getAll(...subjectIds.map(x=>c('subjects').doc(id(x)))):[];
+                need(exams.every(e=>e.ownerUid===u.uid&&e.departmentId===departmentId&&e.semesterId===sem.id)&&subjects.every(s=>s.exists&&s.data().ownerUid===u.uid&&s.data().courseId===course.id),'Legacy session spans different scopes or has missing references. Keep it for historical exams and create a new linked session.','failed-precondition');
+            }
+            data.academicYear=str(d.academicYear,30);data.description=opt(d.description);
+        }
     }
-
-    return {
-        id: await save(name, d.id, data)
-    };
+    return {id:await save(name,d.id,data)};
 }
-
-/* =====================================================
-   QUESTION BANK
-===================================================== */
-
+function validateExamSession(subject,session,previous=null){
+    // Existing exams may keep a historical session link, even if it predates scoped sessions.
+    if(previous&&previous.subjectId===subject.id&&previous.sessionId===session.id)return;
+    need(subject.departmentId===session.departmentId&&(!session.courseId||session.courseId===subject.courseId)&&(!session.semesterId||session.semesterId===subject.semesterId),'Exam session does not match the selected department, course or semester.');
+}
 function questionData(d) {
 
     need(
@@ -1707,6 +1660,7 @@ async function saveExam(u, d) {
         'permission-denied'
     );
 
+    validateExamSession(subject,session,previous);
     const es = await eligible(u);
 
     const allowed = new Set(
@@ -1787,6 +1741,8 @@ async function saveExam(u, d) {
 
         semesterId:
             subject.semesterId,
+
+        courseId: subject.courseId || '',
 
         subjectId:
             subject.id,
@@ -2148,6 +2104,7 @@ async function publish(u, d) {
         'permission-denied'
     );
 
+    validateExamSession(subject,session);
     const allowed = new Set(
         (await eligible(u))
             .filter(s =>
@@ -3748,6 +3705,7 @@ async function sendNotification(u, d) {
         await b.commit();
     }
 
+    const emailQueued=await queueEmailSafe('notification:'+ref.id,people,'New announcement');
     let sent = 0;
     let tokens = [];
 
@@ -3848,14 +3806,7 @@ async function sendNotification(u, d) {
         }
     }
 
-    return {
-
-        recipients:
-            people.length,
-
-        pushSent:
-            sent
-    };
+    return {recipients:people.length,pushSent:sent,emailQueued};
 }
 
 async function notificationRead(u, d) {
@@ -3994,7 +3945,7 @@ async function list(u, d) {
 
         role(u, 'superadmin');
 
-        return (await allList(name))
+        return rows(await c('users').get())
             .map(x => ({
                 ...cleanUser(x),
                 id: x.id
@@ -4077,7 +4028,396 @@ async function list(u, d) {
    REGISTER API ACTIONS
 ===================================================== */
 
+/* Academic resources, app releases, marks, performance and account security. */
+const extensionTypes=['notes','career','vacancy','training','internship','app'];
+const fileTypes={pdf:'application/pdf',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',pptx:'application/vnd.openxmlformats-officedocument.presentationml.presentation',xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',txt:'text/plain',apk:'application/vnd.android.package-archive',ipa:'application/octet-stream'};
+const fileLimit=type=>type==='app'?150*1024*1024:20*1024*1024;
+const extensionLink=value=>{if(!value)return '';const link=str(value,2000);let url;try{url=new URL(link);}catch{fail('Enter a valid HTTPS link.');}need(url.protocol==='https:'&&!url.username&&!url.password,'Only HTTPS links are accepted.');return url.href;};
+const resourcePath=(owner,key)=>`ttep_uploads/${owner}/${key}/file`;
+async function changeInitialPassword(u,d,request){
+    role(u,'student','faculty');need(u.mustChangePassword===true,'Password change is not required.','failed-precondition');
+    const authenticatedAt=Number(request.auth?.token?.auth_time||0)*1000;
+    need(authenticatedAt>0&&now()-authenticatedAt<5*60*1000,'Sign in again before changing your password.','failed-precondition');
+    const password=d.password;need(typeof password==='string'&&password.length>=8&&password.length<=128,'Use a new password of 8–128 characters.');
+    await auth.updateUser(u.uid,{password});
+    await c('users').doc(u.uid).update({mustChangePassword:false,passwordChangedAt:now(),updatedAt:now()});
+    return {ok:true};
+}
+async function requirePasswordChange(u,d){
+    role(u,'superadmin');const ref=c('users').doc(id(d.id));
+    await db.runTransaction(async t=>{const s=await t.get(ref);need(s.exists&&['faculty','student'].includes(s.data().role)&&!s.data().deletionPending,'Invalid account.');
+        if(s.data().role==='student'){const attempts=await t.get(c('exam_attempts').where('studentUid','==',ref.id).where('status','==','active').limit(1));need(attempts.empty,'Student has an active exam.','failed-precondition');}
+        t.update(ref,{mustChangePassword:true,updatedAt:now()});});
+    await audit(u,'requirePasswordChange',ref.id);return {ok:true};
+}
+// Course records are faculty-owned; student profiles only have department + semester.
+async function extensionScope(u,d,{marks=false}={}){
+    role(u,'faculty');const departmentId=id(d.departmentId);need(facultyScope(u,departmentId),'Department not assigned.','permission-denied');
+    const dept=await get('departments',departmentId);need(dept.active===true&&dept.collegeId===u.collegeId,'Invalid department.');
+    const courseId=d.courseId?id(d.courseId):'',semesterId=d.semesterId?id(d.semesterId):'',sessionId=d.sessionId?id(d.sessionId):'';
+    const course=courseId?await owned('courses',courseId,u):null;
+    const sem=semesterId?await get('semesters',semesterId):null;
+    const session=sessionId?await owned('exam_sessions',sessionId,u):null;
+    need(!course||(course.active&&course.collegeId===u.collegeId&&course.departmentId===departmentId),'Invalid course.');
+    need(!sem||(sem.active&&sem.departmentId===departmentId&&(!sem.collegeId||sem.collegeId===u.collegeId)),'Invalid semester.');
+    need(!session||(session.active&&session.collegeId===u.collegeId&&session.departmentId===departmentId&&(!session.courseId||session.courseId===courseId)&&(!session.semesterId||session.semesterId===semesterId)),'Invalid examination session.');
+    const academicYear=session?String(session.academicYear||''):opt(d.academicYear,30);
+    if(d.academicYear&&session)need(d.academicYear===academicYear,'Academic year does not match the session.');
+    if(marks)need(courseId&&semesterId&&sessionId&&academicYear,'Select department, course, semester and academic session.');
+    return {collegeId:u.collegeId,departmentId,departmentName:dept.name||departmentId,courseId,courseName:course?.name||'',semesterId,semesterName:sem?.name||'',sessionId,sessionName:session?.name||'',academicYear};
+}
+async function extensionAudience(u,scope){
+    let students=rows(await c('users').where('collegeId','==',u.collegeId).where('departmentId','==',scope.departmentId).get()).filter(s=>s.role==='student'&&s.active===true&&(!scope.semesterId||s.semesterId===scope.semesterId)&&!s.deletionPending);
+    if(scope.sessionId||scope.academicYear||scope.courseId){
+        // Target course/session/year using explicit published exam assignments, never assume enrollment.
+        const sessions=rows(await c('exam_sessions').where('ownerUid','==',u.uid).where('departmentId','==',scope.departmentId).get());
+        const sessionIds=new Set(sessions.filter(s=>s.departmentId===scope.departmentId&&(!scope.sessionId||s.id===scope.sessionId)&&(!scope.academicYear||s.academicYear===scope.academicYear)&&(!scope.courseId||!s.courseId||s.courseId===scope.courseId)&&(!scope.semesterId||!s.semesterId||s.semesterId===scope.semesterId)).map(s=>s.id));
+        const exams=rows(await c('exams').where('ownerUid','==',u.uid).where('departmentId','==',scope.departmentId).get()).filter(e=>e.status==='published'&&sessionIds.has(e.sessionId)&&(!scope.semesterId||e.semesterId===scope.semesterId));
+        const subjects=scope.courseId?new Map(rows(await c('subjects').where('ownerUid','==',u.uid).where('departmentId','==',scope.departmentId).get()).map(s=>[s.id,s])):null;
+        const ids=new Set(exams.filter(e=>!subjects||e.courseId===scope.courseId||subjects.get(e.subjectId)?.courseId===scope.courseId).flatMap(e=>e.studentIds||[]));
+        students=students.filter(s=>ids.has(s.id));
+    }
+    return students;
+}
+function canReadResource(u,p){
+    if(p.ownerUid===u.uid&&(u.role==='superadmin'||u.role==='faculty'))return true;
+    if(p.status!=='published')return false;
+    if(p.type==='app')return ['student','faculty'].includes(u.role);
+    return u.role==='student'&&u.collegeId===p.collegeId&&u.departmentId===p.departmentId&&(!p.semesterId||u.semesterId===p.semesterId)&&Array.isArray(p.recipientUids)&&p.recipientUids.includes(u.uid);
+}
+function resourcePublic(p,u){const {recipientUids,...rest}=p;return {...rest,recipientCount:recipientUids?.length||0,canManage:p.ownerUid===u.uid};}
+async function resourceDraft(u,d){
+    const type=str(d.type,20);need(extensionTypes.includes(type),'Invalid resource type.');role(u,type==='app'?'superadmin':'faculty');
+    const scope=type==='app'?{}:await extensionScope(u,d);
+    const platform=type==='app'?str(d.platform,12):'';if(type==='app')need(['android','ios'].includes(platform),'Select Android or iOS.');
+    const fileName=d.fileName?str(d.fileName,200):'';const ext=fileName?fileName.split('.').pop().toLowerCase():'';
+    const link=extensionLink(d.link);const description=opt(d.description,4000);
+    if(fileName){need(type==='app'?(platform==='android'?ext==='apk':ext==='ipa'):['pdf','docx','pptx','xlsx','txt'].includes(ext),'Unsupported file type.');}
+    if(type==='notes')need(fileName||link,'Add a notes file or link.');
+    if(type==='app')need(platform==='android'?ext==='apk':(ext==='ipa'||link),'Upload an APK for Android, or an IPA / installation link for iOS.');
+    if(type!=='notes'&&type!=='app')need(description||link||fileName,'Add details or a link.');
+    const ref=c('resources').doc();const record={ownerUid:u.uid,ownerName:u.name,type,title:str(d.title),description,link,platform,version:type==='app'?str(d.version,40):'',...scope,fileName,contentType:fileName?fileTypes[ext]:'',filePath:fileName?resourcePath(u.uid,ref.id):'',maxBytes:fileLimit(type),status:'draft',recipientUids:[],createdAt:now(),updatedAt:now()};
+    await ref.set(record);return {id:ref.id,filePath:record.filePath,contentType:record.contentType,maxBytes:record.maxBytes};
+}
+async function resourceList(u,d){
+    role(u,'faculty','student','superadmin');const apps=d.apps===true;let list;
+    if(u.role==='student'||(apps&&u.role==='faculty'))list=rows(await (apps?c('resources').where('type','==','app'):c('resources').where('collegeId','==',u.collegeId).where('departmentId','==',u.departmentId)).where('status','==','published').get());
+    else list=rows(await c('resources').where('ownerUid','==',u.uid).get());
+    return list.filter(p=>(p.type==='app')===apps&&canReadResource(u,p)).sort((a,b)=>(b.publishedAt||b.createdAt)-(a.publishedAt||a.createdAt)).map(p=>resourcePublic(p,u));
+}
+async function resourcePublish(u,d){
+    const p=await owned('resources',d.id,u);role(u,p.type==='app'?'superadmin':'faculty');
+    need(['draft','hidden'].includes(p.status),'Resource already published.');
+    if(p.filePath){const {getStorage}=require('firebase-admin/storage');let meta;try{[meta]=await getStorage().bucket(process.env.TTEP_STORAGE_BUCKET||undefined).file(p.filePath).getMetadata();}catch(e){if(Number(e.code)===404)fail('Upload the file before publishing.','failed-precondition');throw e;}
+        need(Number(meta.size)>0&&Number(meta.size)<=p.maxBytes&&meta.contentType===p.contentType,'Uploaded file does not match the allowed size/type.');}
+    const scope=p.type==='app'?{}:await extensionScope(u,p);
+    const people=p.type==='app'?[]:await extensionAudience(u,scope);
+    need(p.type==='app'||people.length>0,'No eligible students for this selection. For course/session/year targeting, publish and assign an exam first, or target the department/semester.');
+    const recipientUids=people.map(s=>s.id);need(Buffer.byteLength(JSON.stringify(recipientUids))<600000,'Too many recipients; narrow the audience.');const stamp=now();const ref=c('resources').doc(p.id);
+    await db.runTransaction(async t=>{const s=await t.get(ref);need(s.exists&&s.data().ownerUid===u.uid&&s.data().status===p.status,'Resource changed. Refresh.','failed-precondition');t.update(ref,{...scope,status:'published',recipientUids,publishedAt:stamp,updatedAt:stamp});});
+    const emailPeople=p.type==='app'?(d.notify===true?rows(await c('users').get()).filter(x=>x.active===true&&!x.deletionPending&&['faculty','student'].includes(x.role)):[]):people;
+    const emailQueued=await queueEmailSafe('resource:'+p.id+':'+stamp,emailPeople,p.type==='app'?'New app release':'New academic resource');
+    await audit(u,'publishResource',p.id);return {ok:true,recipients:people.length,emailQueued};
+}
+async function resourceHide(u,d){const p=await owned('resources',d.id,u);role(u,p.type==='app'?'superadmin':'faculty');need(p.status==='published','Resource is not published.');await c('resources').doc(p.id).update({status:'hidden',updatedAt:now()});await audit(u,'hideResource',p.id);return {ok:true};}
+async function marksCohort(u,scope){return rows(await c('users').where('collegeId','==',u.collegeId).where('departmentId','==',scope.departmentId).where('semesterId','==',scope.semesterId).get()).filter(s=>s.role==='student'&&s.active===true&&!s.deletionPending);}
+// The batch is independent of a quiz/CT session. Existing session-linked sheets remain readable.
+async function marksScope(u,d){
+    const scope=await extensionScope(u,d);
+    need(scope.courseId&&scope.semesterId&&scope.academicYear,'Select department, course, semester and academic year.');
+    return scope;
+}
+async function marksOverview(u,d){
+    const scope=await marksScope(u,{...d,sessionId:''});
+    const students=await marksCohort(u,scope);
+    const matches=s=>s.ownerUid===u.uid&&s.collegeId===u.collegeId&&s.departmentId===scope.departmentId&&s.courseId===scope.courseId&&s.semesterId===scope.semesterId;
+    const [rawSheets,rawExams,sessions,subjects,results]=await Promise.all([
+        c('marks_sheets').where('ownerUid','==',u.uid).get().then(rows),
+        c('exams').where('ownerUid','==',u.uid).get().then(rows),
+        c('exam_sessions').where('ownerUid','==',u.uid).get().then(rows),
+        c('subjects').where('ownerUid','==',u.uid).get().then(rows),
+        c('results').where('ownerUid','==',u.uid).get().then(rows)
+    ]);
+    const bySession=new Map(sessions.map(s=>[s.id,s])),bySubject=new Map(subjects.map(s=>[s.id,s]));
+    const sheets=rawSheets.filter(s=>matches(s)&&s.academicYear===scope.academicYear).map(s=>({...s,source:'Uploaded marks'}));
+    const exams=rawExams.filter(e=>{
+        const session=bySession.get(e.sessionId),subject=bySubject.get(e.subjectId);
+        const courseId=e.courseId||subject?.courseId;
+        return e.status==='published'&&matches({...e,courseId})&&session?.ownerUid===u.uid&&session.collegeId===u.collegeId&&session.academicYear===scope.academicYear;
+    });
+    const byExam=new Map(),currentUids=new Set(students.map(s=>s.id));
+    // Old online result records lack an immutable cohort snapshot; only current roster
+    // students can be attributed safely when a published exam's scope has been edited.
+    for(const r of results){if(!currentUids.has(r.studentUid))continue;if(!byExam.has(r.examId))byExam.set(r.examId,[]);byExam.get(r.examId).push(r);}
+    const online=exams.map(e=>({id:'online_'+e.id,source:'Online exam',title:e.title,subjectName:e.subjectName||bySubject.get(e.subjectId)?.name||'',subjectCode:e.subjectCode||bySubject.get(e.subjectId)?.code||'',sessionName:e.sessionName||bySession.get(e.sessionId)?.name||'',published:e.resultsPublished===true,total:Number.isFinite(e.count*e.marks)?e.count*e.marks:null,entries:(byExam.get(e.id)||[]).filter(r=>typeof r.studentUid==='string'&&Number.isFinite(r.score)&&Number.isFinite(r.total)&&r.total>0).map(r=>({uid:r.studentUid,name:r.name||'',rollNumber:r.rollNumber||'',score:r.score,total:r.total}))}));
+    const roster=students.map(s=>({id:s.id,name:s.name,rollNumber:s.rollNumber,section:s.section||''})).sort((a,b)=>String(a.rollNumber).localeCompare(String(b.rollNumber)));
+    return {scope,students:roster,sheets:sheets.sort((a,b)=>a.title.localeCompare(b.title,undefined,{numeric:true})),online:online.sort((a,b)=>a.title.localeCompare(b.title,undefined,{numeric:true}))};
+}
+async function marksImport(u,d){
+    const scope=await marksScope(u,d);const subject=await owned('subjects',d.subjectId,u);
+    need(subject.active&&subject.collegeId===u.collegeId&&subject.departmentId===scope.departmentId&&subject.courseId===scope.courseId&&subject.semesterId===scope.semesterId,'Subject does not match selected scope.');
+    const title=str(d.title,100),total=num(d.total,0.01,10000),passPercentage=num(d.passPercentage??40,0,100);
+    need(Array.isArray(d.rows)&&d.rows.length>0&&d.rows.length<=2000,'Import 1–2000 marks rows.');
+    const students=await marksCohort(u,scope),byRoll=new Map(students.map(s=>[s.rollNumber,s]));const seen=new Set();
+    const entries=d.rows.map((r,i)=>{const roll=String(r.rollNumber??'').trim();need(/^\d{13}$/.test(roll),`Row ${i+2}: invalid roll number.`);const s=byRoll.get(roll);need(s,`Row ${i+2}: student not in selected cohort.`);need(!seen.has(roll),`Row ${i+2}: duplicate roll number.`);seen.add(roll);need(r.marks!==''&&r.marks!==null&&r.marks!==undefined&&(typeof r.marks==='number'||typeof r.marks==='string'&&r.marks.trim()!==''),`Row ${i+2}: marks required.`);const score=num(r.marks,0,total);return {uid:s.id,rollNumber:roll,name:s.name,score,total,percentage:Math.round(score/total*10000)/100,passed:score/total*100>=passPercentage};});
+    const key=hash(JSON.stringify([u.uid,scope.departmentId,scope.courseId,scope.semesterId,scope.sessionId||('year:'+scope.academicYear),subject.id,title.toLowerCase()]));
+    const ref=c('marks_sheets').doc(key);const stamp=now();const published=d.published===true;
+    const sheet={...scope,ownerUid:u.uid,subjectId:subject.id,subjectName:subject.name,subjectCode:subject.code||'',title,total,passPercentage,published,entries,studentUids:entries.map(r=>r.uid),updatedAt:stamp};need(Buffer.byteLength(JSON.stringify(sheet))<800000,'Marks sheet too large.');
+    await db.runTransaction(async t=>{const old=await t.get(ref);need(!old.exists||d.replace===true,'Assessment already exists. Enable replace to update it.','already-exists');t.set(ref,{...sheet,createdAt:old.data()?.createdAt||stamp});});
+    const people=published?students.filter(s=>entries.some(r=>r.uid===s.id)):[];const emailQueued=await queueEmailSafe('marks:'+key+':'+stamp,people,'New assessment marks');await audit(u,'importMarks',key);return {ok:true,count:entries.length,emailQueued};
+}
+async function marksVisibility(u,d){role(u,'faculty');const sheet=await owned('marks_sheets',d.id,u);await marksScope(u,sheet);const stamp=now();await c('marks_sheets').doc(sheet.id).update({published:d.published===true,updatedAt:stamp});const people=d.published===true?(await marksCohort(u,sheet)).filter(s=>sheet.entries.some(r=>r.uid===s.id)):[];const emailQueued=await queueEmailSafe('marks:'+sheet.id+':'+stamp,people,'New assessment marks');await audit(u,'marksVisibility',sheet.id);return {ok:true,emailQueued};}
+async function performance(u,d){
+    role(u,'faculty','student');const uid=u.role==='student'?u.uid:id(d.studentUid);let person=u;
+    if(u.role==='faculty'){person=await get('users',uid);need(person.role==='student'&&person.active===true&&!person.deletionPending&&person.collegeId===u.collegeId&&facultyScope(u,person.departmentId),'Student outside assigned departments.','permission-denied');}
+    const all=rows(await c('results').where('studentUid','==',uid).get()).filter(r=>u.role==='student'||r.ownerUid===u.uid);
+    const ex=all.length?await db.getAll(...all.map(r=>c('exams').doc(r.examId))):[];
+    const exams=all.flatMap((r,i)=>{const e=ex[i].data();if(!e||(u.role==='student'?!e.resultsPublished:e.ownerUid!==u.uid))return [];return [{id:r.id,source:'Online exam',title:e.title,subject:e.subjectName,score:r.score,total:r.total,percentage:r.percentage,passed:r.passed===true,date:r.submittedAt||0}];});
+    const sheets=rows(await c('marks_sheets').where('studentUids','array-contains',uid).get()).filter(s=>u.role==='student'||s.ownerUid===u.uid);
+    const marks=sheets.flatMap(s=>{if(u.role==='student'&&!s.published)return [];const r=s.entries?.find(x=>x.uid===uid);return r?[{id:s.id,source:'Uploaded marks',title:s.title,subject:s.subjectName,score:r.score,total:r.total,percentage:r.percentage,passed:r.passed===true,date:s.updatedAt||0}]:[];});
+    return {name:person.name,rollNumber:person.rollNumber||'',records:[...exams,...marks].sort((a,b)=>a.date-b.date)};
+}
+// Email outbox: never include marks, private file links, temporary passwords or recipient lists.
+async function queueEmailSafe(event,people,subject){
+    let count=0;try{for(let i=0;i<people.length;i+=400){const batch=db.batch();const group=people.slice(i,i+400).filter(p=>p.email&&p.id);for(const p of group)batch.set(c('email_outbox').doc(hash(event+':'+p.id)),{uid:p.id,subject,status:'pending',attempts:0,nextAt:now(),createdAt:now()});await batch.commit();count+=group.length;}}catch(e){console.error('TTEP email queue failed',{code:String(e?.code||'unknown')});return {count,error:true};}return {count,error:false};
+}
+exports.ttepDeliverEmail=onSchedule({region,schedule:'every 5 minutes',timeoutSeconds:120,secrets:['TTEP_BREVO_API_KEY']},async()=>{
+    const key=process.env.TTEP_BREVO_API_KEY,from=process.env.TTEP_EMAIL_FROM;
+    if(!key||!from){console.warn('TTEP email sender not configured');return;}
+    const jobs=await c('email_outbox').where('status','==','pending').where('nextAt','<=',now()).limit(40).get();
+    for(let i=0;i<jobs.docs.length;i+=5)await Promise.all(jobs.docs.slice(i,i+5).map(async j=>{
+        const job=await db.runTransaction(async t=>{const s=await t.get(j.ref),x=s.data();if(!s.exists||x.status!=='pending'||x.nextAt>now())return null;t.update(j.ref,{nextAt:now()+180000,attempts:(x.attempts||0)+1});return {...x,attempts:(x.attempts||0)+1};});if(!job)return;
+        try{const s=await c('users').doc(job.uid).get(),p=s.data();if(!s.exists||!p.active||p.deletionPending||!p.email){await j.ref.update({status:'cancelled',finishedAt:now()});return;}
+            const response=await fetch('https://api.brevo.com/v3/smtp/email',{method:'POST',headers:{'api-key':key,'Content-Type':'application/json','accept':'application/json'},body:JSON.stringify({sender:{name:'TTEP Exam Portal',email:from},to:[{email:p.email}],subject:'TTEP | '+job.subject,textContent:'A new update is available in your TTEP account. Sign in to view it: https://ttepportal.vercel.app/'}),signal:AbortSignal.timeout(8000)});
+            if(!response.ok)throw Error('Provider status '+response.status);await j.ref.update({status:'sent',finishedAt:now()});
+        }catch(e){await j.ref.update({status:job.attempts>=5?'failed':'pending',nextAt:now()+Math.min(3600000,60000*2**job.attempts),lastError:'Email delivery failed'});}
+    }));
+});
+async function emailStatus(u){role(u,'superadmin');return rows(await c('email_outbox').orderBy('createdAt','desc').limit(200).get()).map(({id,subject,status,attempts,createdAt,finishedAt})=>({id,subject,status,attempts,createdAt,finishedAt:finishedAt||0}));}
+async function emailRetry(u,d){role(u,'superadmin');const ref=c('email_outbox').doc(id(d.id));await db.runTransaction(async t=>{const snap=await t.get(ref);need(snap.exists&&snap.data().status==='failed','Only failed emails can be retried.');t.update(ref,{status:'pending',attempts:0,nextAt:now()});});return {ok:true};}
+async function deleteFaculty(u,d){
+    role(u,'superadmin');const uid=id(d.id),ref=c('users').doc(uid);need(uid!==u.uid&&d.confirmSharedAuth===true,'Confirm deletion of the shared authentication account.');
+    await db.runTransaction(async t=>{const s=await t.get(ref),p=s.data();need(s.exists&&p.role==='faculty'&&typeof p.email==='string'&&p.email.length>0&&d.confirmation===p.email,'Faculty confirmation does not match.');
+        const [exams,attempts,assignments]=await Promise.all([t.get(c('exams').where('ownerUid','==',uid)),t.get(c('exam_attempts').where('ownerUid','==',uid).where('status','==','active').limit(1)),t.get(c('exam_assignments').where('ownerUid','==',uid))]);
+        need(attempts.empty&&!exams.docs.some(x=>x.data().status==='published'&&x.data().endAt>now())&&!assignments.docs.some(x=>pendingRetry(x.data())),'Faculty has active/upcoming examinations or pending reattempts. Finish those before deleting.','failed-precondition');t.update(ref,{active:false,deletionPending:true,updatedAt:now()});});
+    try{try{await auth.deleteUser(uid);}catch(e){if(e.code!=='auth/user-not-found')throw e;}const tokens=c('device_tokens').where('uid','==',uid);for(;;){const snap=await tokens.limit(400).get();if(snap.empty)break;const batch=db.batch();for(const token of snap.docs)batch.delete(token.ref);await batch.commit();}await db.recursiveDelete(c('inboxes').doc(uid));
+        const challenges=await c('learning_challenges').where('ownerUid','==',uid).get();for(const item of challenges.docs){if(item.data().published===true)await item.ref.update({published:false,updatedAt:now()});}
+        await db.runTransaction(async t=>{const s=await t.get(ref);if(!s.exists)return;need(s.data().role==='faculty'&&s.data().deletionPending,'Deletion state changed.');t.delete(ref);t.delete(c('personal_profiles').doc(uid));t.create(c('activity_logs').doc(),{actorUid:u.uid,actorName:u.name,action:'deleteFaculty',target:uid,createdAt:now()});});
+    }catch(e){fail('Faculty deletion incomplete. Account is inactive; retry deletion.','failed-precondition');}return {ok:true};
+}
+
+// Personal profiles are separate from institutional account records. Only the
+// authenticated owner can read or replace this document through the callable.
+const profileFields={bio:1500,phone:30,qualifications:1000,skills:700,interests:700,achievements:1000,certifications:1000,location:120};
+const facultyProfileFields={designation:120,specialization:300,experience:500,researchInterests:700};
+const studentProfileFields={careerGoal:500,projects:1000,training:700};
+const profileLinks=['website','linkedin','github'];
+function personalFields(roleName){return {...profileFields,...(roleName==='faculty'?facultyProfileFields:roleName==='student'?studentProfileFields:{})};}
+function profilePhoto(value){
+    if(value==='')return '';
+    const prefix='data:image/jpeg;base64,';
+    need(typeof value==='string'&&value.startsWith(prefix)&&value.length<=123000,'Profile photo must be a compressed JPEG (maximum 90 KB).');
+    const encoded=value.slice(prefix.length);
+    need(/^[A-Za-z0-9+/]+={0,2}$/.test(encoded),'Invalid profile photo.');
+    const bytes=Buffer.from(encoded,'base64');
+    need(bytes.toString('base64')===encoded&&bytes.length<=90*1024&&bytes.length>10&&bytes[0]===255&&bytes[1]===216&&bytes[bytes.length-2]===255&&bytes[bytes.length-1]===217,'Invalid JPEG photo.');
+    // Validate JPEG segment bounds and dimensions before the first scan.
+    let pos=2,width=0,height=0,scan=false;
+    while(pos<bytes.length-2){
+        need(bytes[pos++]===255,'Invalid JPEG photo.');
+        while(bytes[pos]===255)pos++;
+        const marker=bytes[pos++];
+        need(pos+2<=bytes.length,'Invalid JPEG photo.');
+        const length=bytes.readUInt16BE(pos);
+        need(length>=2&&pos+length<=bytes.length-2,'Invalid JPEG photo.');
+        if([0xc0,0xc1,0xc2].includes(marker)){
+            need(length>=8,'Invalid JPEG photo.');height=bytes.readUInt16BE(pos+3);width=bytes.readUInt16BE(pos+5);
+        }
+        if(marker===0xda){scan=true;break;}
+        pos+=length;
+    }
+    need(scan&&width>0&&height>0&&width<=512&&height<=512,'Photo must be at most 512 × 512 pixels.');
+    return value;
+}
+function normalizePersonalProfile(roleName,d){
+    need(d&&typeof d==='object'&&!Array.isArray(d),'Invalid profile.');
+    const fields=personalFields(roleName),allowed=new Set([...Object.keys(fields),...profileLinks,'photo','expectedUpdatedAt']);
+    need(Object.keys(d).every(key=>allowed.has(key)),'Only personal profile fields may be edited.');
+    const result={};
+    for(const [key,max] of Object.entries(fields)){
+        const value=d[key]??'';need(typeof value==='string'&&value.trim().length<=max,'Invalid '+key+' (maximum '+max+' characters).');result[key]=value.trim();
+    }
+    need(!result.phone||/^[+0-9() .-]{5,30}$/.test(result.phone),'Enter a valid contact number.');
+    for(const key of profileLinks){const value=d[key]??'';need(typeof value==='string','Invalid profile link.');result[key]=extensionLink(value.trim());}
+    result.photo=profilePhoto(d.photo??'');
+    return result;
+}
+async function myProfile(u){
+    role(u,'student','faculty','superadmin');need(!u.deletionPending,'Account is inactive.','permission-denied');
+    const snap=await c('personal_profiles').doc(u.uid).get();
+    const stored=snap.data()||{},data={};
+    for(const key of [...Object.keys(personalFields(u.role)),...profileLinks,'photo'])data[key]=typeof stored[key]==='string'?stored[key]:'';
+    return {...data,updatedAt:stored.updatedAt||0};
+}
+async function saveMyProfile(u,d){
+    role(u,'student','faculty','superadmin');
+    const value=normalizePersonalProfile(u.role,d);
+    const expected=d.expectedUpdatedAt;
+    need(Number.isSafeInteger(expected)&&expected>=0,'Refresh your profile before saving.');
+    const account=c('users').doc(u.uid),ref=c('personal_profiles').doc(u.uid);
+    return db.runTransaction(async t=>{
+        const [a,p]=await Promise.all([t.get(account),t.get(ref)]),fresh=a.data();
+        need(a.exists&&fresh.active===true&&!fresh.deletionPending&&!fresh.mustChangePassword&&fresh.role===u.role,'Account is not eligible to edit its profile.','permission-denied');
+        const last=p.data()?.updatedAt||0;
+        need(last===expected,'Profile changed elsewhere. Refresh before saving.','failed-precondition');
+        const updatedAt=Math.max(now(),last+1);
+        t.set(ref,{...value,updatedAt});
+        return {ok:true,updatedAt,profile:value};
+    });
+}
+
+// TTEP 3.0: independent practice content, never sourced from examination papers.
+// Coding exercises are either output quizzes or faculty-reviewed source text.
+// No student code is executed on the client or server.
+const learningBuiltins = [
+ ['p-algo-1','practice','Algorithms','Linear search','What is the worst-case time complexity of linear search?',['O(1)','O(log n)','O(n)','O(n²)'],2,'In the worst case every item is inspected.'],
+ ['p-db-1','practice','Databases','Primary keys','Which property must a primary key have?',['Duplicate values','Unique, non-null values','Only text values','Only negative values'],1,'A primary key uniquely identifies a row and cannot be null.'],
+ ['p-os-1','practice','Operating systems','Processes','Which scheduling algorithm uses a fixed time quantum?',['FCFS','SJF','Round Robin','Priority without preemption'],2,'Round Robin rotates runnable processes after a time quantum.'],
+ ['p-net-1','practice','Networking','Network protocols','Which protocol provides reliable ordered byte delivery?',['UDP','TCP','ARP','ICMP'],1,'TCP provides a reliable ordered byte stream.'],
+ ['p-web-1','practice','Web technology','HTML forms','Which HTTP method is typically used to submit a new resource?',['GET','POST','HEAD','TRACE'],1,'POST submits data for processing or resource creation.'],
+ ['p-ds-1','practice','Data structures','Stack','A stack follows which ordering?',['FIFO','LIFO','Random','Sorted'],1,'Last in, first out.'],
+ ['p-ml-1','practice','Machine learning','Evaluation','What does a confusion matrix summarize?',['Training time only','Class prediction counts','Disk usage','Learning rate only'],1,'It counts predictions against actual classes.'],
+ ['p-oop-1','practice','OOP','Encapsulation','What is encapsulation?',['Combining data and behavior with controlled access','Sorting arrays','Deleting classes','Running only one thread'],0,'Encapsulation controls access to an object’s internal state.'],
+ ['p-math-1','practice','Mathematics','Percentages','A student scores 36 out of 45. What is the percentage?',['70%','75%','80%','85%'],2,'36 divided by 45 times 100 equals 80.'],
+ ['p-sec-1','practice','Security','Passwords','Which is a safer password storage approach?',['Plain text','Reversible encoding only','Salted adaptive password hashing','A shared password for all users'],2,'Adaptive password hashing with a unique salt makes guessing more expensive.'],
+ ['c-c-1','coding','C','Integer division','Predict the output:\n#include <stdio.h>\nint main(void) { printf("%d", 7 / 2); return 0; }',['3','3.5','4','7'],0,'Both operands are integers, so the fractional part is discarded.'],
+ ['c-c-2','coding','C','Loops','Predict the output:\n#include <stdio.h>\nint main(void) { int s=0; for(int i=1;i<=4;i++) s+=i; printf("%d",s); return 0; }',['4','6','10','16'],2,'1 + 2 + 3 + 4 = 10.'],
+ ['c-java-1','coding','Java','String length','Predict the output inside main:\nString s = "TTEP";\nSystem.out.println(s.length());',['3','4','5','Error'],1,'The string contains four characters.'],
+ ['c-java-2','coding','Java','Arrays','Predict the output inside main:\nint[] a = {3, 6, 9};\nSystem.out.println(a[1]);',['3','6','9','Error'],1,'Java arrays are zero-indexed.'],
+ ['c-py-1','coding','Python','Range','Predict the output:\nprint(sum(range(1, 5)))',['6','10','15','5'],1,'range(1,5) produces 1,2,3,4.'],
+ ['c-py-2','coding','Python','Lists','Predict the output:\na = [2, 4, 6]\na.append(8)\nprint(len(a))',['3','4','8','Error'],1,'append adds one element to the list.'],
+ ['c-js-1','coding','JavaScript','Strict equality','Predict the output:\nconsole.log(2 === "2");',['true','false','2','undefined'],1,'Strict equality does not coerce operand types.'],
+ ['c-js-2','coding','JavaScript','Array mapping','Predict the output:\nconsole.log([1,2,3].map(x => x*2).join(","));',['1,2,3','2,4,6','6','undefined'],1,'map produces a new array with each value doubled.']
+].map(([id,kind,topic,title,prompt,options,correct,explanation])=>({id,kind,topic,title,prompt,options,correct,explanation,mode:'objective',ownerUid:'',published:true,builtin:true,points:kind==='coding'?20:10}));
+const learningKind = v => {need(['practice','coding'].includes(v),'Invalid learning arena.');return v;};
+const learningDay = stamp => new Date(stamp+19800000).toISOString().slice(0,10); // IST calendar day
+const learningDayNumber = day => Math.floor(Date.parse(day+'T00:00:00Z')/86400000);
+const learningAttemptKey=(uid,challengeId)=>hash(JSON.stringify([uid,challengeId]));
+async function learningGuard(u){
+ role(u,'student');
+ const snap=await c('exam_attempts').where('studentUid','==',u.uid).where('status','==','active').get();
+ need(!snap.docs.some(s=>s.data().deadline>now()),'Learning Arena and Skill Passport are unavailable during an active examination.','failed-precondition');
+}
+function learningVisible(u,q){return q.builtin===true||(q.published===true&&q.collegeId===u.collegeId&&q.departmentId===u.departmentId&&q.semesterId===u.semesterId);}
+function learningPublic(q){const {correct,explanation,ownerUid,collegeId,...pub}=q;return pub;}
+function learningReceipt(a){return {challengeId:a.challengeId,kind:a.kind,mode:a.mode,title:a.title,status:a.status,attempts:a.attempts,points:a.points||0,completedAt:a.completedAt||0,updatedAt:a.updatedAt||0,feedback:a.feedback||'',...(a.mode==='code'?{code:a.code||''}:{})};}
+async function learningList(u,d){
+ const kind=learningKind(d.kind);role(u,'faculty','student');
+ if(u.role==='faculty'){
+  const mine=rows(await c('learning_challenges').where('ownerUid','==',u.uid).get()).filter(q=>q.kind===kind&&q.collegeId===u.collegeId&&facultyScope(u,q.departmentId));
+  return {challenges:mine.sort((a,b)=>b.createdAt-a.createdAt),attempts:[],dailyId:''};
+ }
+ await learningGuard(u);
+ const custom=rows(await c('learning_challenges').where('collegeId','==',u.collegeId).get()).filter(q=>q.kind===kind&&learningVisible(u,q));
+ const base=learningBuiltins.filter(q=>q.kind===kind);
+ const challenges=[...base,...custom].map(learningPublic);
+ const keys=new Set(challenges.map(q=>q.id));
+ const attempts=rows(await c('learning_attempts').where('studentUid','==',u.uid).get()).filter(a=>a.kind===kind&&keys.has(a.challengeId)).map(learningReceipt);
+ return {challenges,attempts,dailyId:base[learningDayNumber(learningDay(now()))%base.length].id};
+}
+async function learningCreate(u,d){
+ role(u,'faculty');const kind=learningKind(d.kind),departmentId=id(d.departmentId),semesterId=id(d.semesterId);
+ need(facultyScope(u,departmentId),'Department not assigned.','permission-denied');
+ const [dept,sem]=await Promise.all([get('departments',departmentId),get('semesters',semesterId)]);
+ need(dept.active===true&&dept.collegeId===u.collegeId&&sem.active===true&&sem.departmentId===departmentId,'Invalid department or semester.');
+ need(['objective','code'].includes(d.mode),'Invalid challenge type.');const mode=d.mode;need(kind==='coding'||mode==='objective','Practice questions must be objective.');
+ const title=str(d.title,120),topic=str(d.topic,80),prompt=str(d.prompt,6000);
+ let body={};
+ if(mode==='objective'){
+  need(Array.isArray(d.options)&&d.options.length===4,'Enter four options.');const options=d.options.map(v=>str(v,500));need(new Set(options).size===4,'Options must be distinct.');
+  need(Number.isInteger(d.correct),'Select the correct option.');body={options,correct:integer(d.correct,0,3),explanation:opt(d.explanation,1500)};
+ }else body={starter:opt(d.starter,6000),rubric:str(d.rubric,2000)};
+ const ref=c('learning_challenges').doc();await ref.set({kind,mode,title,topic,prompt,...body,ownerUid:u.uid,collegeId:u.collegeId,departmentId,semesterId,published:d.published===true,points:kind==='coding'?20:10,createdAt:now()});
+ await audit(u,'createLearningChallenge',ref.id);return {id:ref.id};
+}
+async function learningVisibility(u,d){
+ role(u,'faculty');const q=await owned('learning_challenges',d.id,u);need(q.collegeId===u.collegeId&&facultyScope(u,q.departmentId),'Department not assigned.','permission-denied');
+ if(d.published===true){const sem=await get('semesters',q.semesterId);need(sem.active===true&&sem.departmentId===q.departmentId,'Semester is inactive.');}
+ await c('learning_challenges').doc(q.id).update({published:d.published===true,updatedAt:now()});await audit(u,'learningVisibility',q.id);return {ok:true};
+}
+async function learningSubmit(u,d){
+ await learningGuard(u);const challengeId=id(d.challengeId),builtin=learningBuiltins.find(q=>q.id===challengeId);
+ const ref=c('learning_attempts').doc(learningAttemptKey(u.uid,challengeId));
+ return db.runTransaction(async t=>{
+  const [profile,old,custom,active]=await Promise.all([t.get(c('users').doc(u.uid)),t.get(ref),...(builtin?[Promise.resolve(null)]:[t.get(c('learning_challenges').doc(challengeId))]),t.get(c('exam_attempts').where('studentUid','==',u.uid).where('status','==','active'))]);
+  const p=profile.data();need(profile.exists&&p.active===true&&p.role==='student'&&!p.mustChangePassword&&!p.deletionPending,'Account is inactive.','permission-denied');
+  need(!active.docs.some(x=>x.data().deadline>now()),'Learning Arena is unavailable during an active examination.','failed-precondition');
+  const q=builtin||(custom?.exists?{...custom.data(),id:custom.id}:null);
+  need(q&&learningVisible(p,q),'Challenge unavailable for your batch.','permission-denied');
+  const a=old.data()||{};if(a.status==='completed'||a.status==='submitted')return learningReceipt(a);
+  need((a.attempts||0)<20,'Attempt limit reached.','failed-precondition');
+  const stamp=Math.max(now(),(a.updatedAt||0)+1),base={challengeId,kind:q.kind,mode:q.mode,title:q.title,ownerUid:q.ownerUid||'',studentUid:u.uid,collegeId:p.collegeId,departmentId:p.departmentId,semesterId:p.semesterId,attempts:(a.attempts||0)+1,updatedAt:stamp,points:0,completedAt:0,feedback:''};
+  let value;
+  if(q.mode==='code'){
+   // Source text is saved only; it is never interpreted or executed.
+   const code=str(d.code,12000);value={...base,status:'submitted',code};
+  }else{
+   need(Number.isInteger(d.selected),'Choose an answer.');const selected=integer(d.selected,0,3),ok=selected===q.correct;
+   value={...base,status:ok?'completed':'retry',selected,points:ok?q.points:0,completedAt:ok?stamp:0,feedback:ok?(q.explanation||'Correct!'):'Not quite. Review the topic and try again.'};
+  }
+  t.set(ref,value);return learningReceipt(value);
+ });
+}
+async function learningReviews(u,d){
+ role(u,'faculty');const q=await owned('learning_challenges',d.challengeId,u);need(q.mode==='code'&&q.collegeId===u.collegeId&&facultyScope(u,q.departmentId),'Challenge unavailable.','permission-denied');
+ const submissions=rows(await c('learning_attempts').where('challengeId','==',q.id).get()).filter(a=>a.ownerUid===u.uid&&a.collegeId===u.collegeId&&facultyScope(u,a.departmentId));
+ const users=submissions.length?await db.getAll(...submissions.map(a=>c('users').doc(a.studentUid))):[];
+ return submissions.flatMap((a,i)=>{const p=users[i].data();return p&&p.role==='student'&&p.active===true&&!p.deletionPending&&p.collegeId===u.collegeId&&facultyScope(u,p.departmentId)&&p.departmentId===q.departmentId&&p.semesterId===q.semesterId?[{...learningReceipt(a),id:a.id,studentName:p.name,rollNumber:p.rollNumber||''}]:[];});
+}
+async function learningReview(u,d){
+ role(u,'faculty');const key=id(d.id);need(['completed','revision'].includes(d.decision),'Invalid review decision.');const feedback=str(d.feedback,2000);
+ return db.runTransaction(async t=>{
+  const ref=c('learning_attempts').doc(key),s=await t.get(ref),a=s.data();need(s.exists&&a.mode==='code'&&a.ownerUid===u.uid&&a.collegeId===u.collegeId&&facultyScope(u,a.departmentId),'Not your submission.','permission-denied');
+  const [qs,ps]=await Promise.all([t.get(c('learning_challenges').doc(a.challengeId)),t.get(c('users').doc(a.studentUid))]);const q=qs.data(),p=ps.data();
+  need(qs.exists&&q.ownerUid===u.uid&&q.collegeId===u.collegeId&&facultyScope(u,q.departmentId)&&ps.exists&&p.active===true&&!p.deletionPending&&p.role==='student'&&p.collegeId===u.collegeId&&facultyScope(u,p.departmentId)&&p.departmentId===q.departmentId&&p.semesterId===q.semesterId,'Submission unavailable.','permission-denied');
+  need(a.status==='submitted'&&Number(d.expectedUpdatedAt)===a.updatedAt,'Submission changed; refresh before reviewing.','failed-precondition');
+  const stamp=now();const patch={status:d.decision,feedback,points:d.decision==='completed'?q.points:0,completedAt:d.decision==='completed'?stamp:0,updatedAt:Math.max(stamp,a.updatedAt+1)};
+  t.update(ref,patch);return {ok:true,...learningReceipt({...a,...patch})};
+ });
+}
+function learningAchievements(attempts,records,stamp=now()){
+ const done=attempts.filter(a=>a.status==='completed'&&a.completedAt>0),practice=done.filter(a=>a.kind==='practice').length,coding=done.filter(a=>a.kind==='coding').length;
+ const points=done.reduce((n,a)=>n+(a.points||0),0),days=new Set(done.map(a=>learningDayNumber(learningDay(a.completedAt))));
+ const today=learningDayNumber(learningDay(stamp));let cursor=days.has(today)?today:today-1,streak=0;while(days.has(cursor)){streak++;cursor--;}
+ const badges=[['first','First Step','Complete one learning challenge',done.length>=1],['practice','Practice Champion','Complete five practice questions',practice>=5],['coding','Code Explorer','Complete five coding challenges',coding>=5],['streak','Consistent Learner','Complete challenges on three consecutive days',streak>=3],['perfect','Perfect Score','Earn 100% on a published assessment',records.some(r=>r.percentage===100)],['academic','Academic Star','Pass five published assessments',records.filter(r=>r.passed===true).length>=5],['points','Rising Star','Earn 100 learning points',points>=100]].map(([id,name,description,earned])=>({id,name,description,earned}));
+ return {points,level:Math.floor(points/100)+1,streak,practice,coding,completed:done.length,badges};
+}
+async function learningSummary(u){
+ role(u,'student');const [attempts,perf]=await Promise.all([c('learning_attempts').where('studentUid','==',u.uid).get().then(rows),performance(u,{})]);
+ return {...learningAchievements(attempts,perf.records),records:perf.records,history:attempts.map(a=>{const {code,feedback,...r}=learningReceipt(a);return r;}).sort((a,b)=>b.updatedAt-a.updatedAt).slice(0,30)};
+}
+async function skillPassport(u){await learningGuard(u);const [p,summary,dept,sem,college]=await Promise.all([myProfile(u),learningSummary(u),get('departments',u.departmentId),get('semesters',u.semesterId),get('colleges',u.collegeId)]);const fields=['bio','qualifications','skills','interests','achievements','certifications','careerGoal','projects','training','website','linkedin','github'];return {name:u.name,rollNumber:u.rollNumber||'',college:college.name||'',department:dept.name||'',semester:sem.name||'',section:u.section||'',details:Object.fromEntries(fields.map(k=>[k,p[k]||''])),summary:{points:summary.points,level:summary.level,practice:summary.practice,coding:summary.coding,badges:summary.badges,assessments:summary.records.length}};}
+async function facultyInsights(u){
+ role(u,'faculty');const [exams,results,sheets,challenges,attempts,students]=await Promise.all([ownList('exams',u),ownList('results',u),ownList('marks_sheets',u),ownList('learning_challenges',u),ownList('learning_attempts',u),eligible(u)]);
+ const roster=new Set(students.map(s=>s.id)),scoped=challenges.filter(q=>q.collegeId===u.collegeId&&facultyScope(u,q.departmentId)),ids=new Set(scoped.map(q=>q.id)),learn=attempts.filter(a=>ids.has(a.challengeId)&&roster.has(a.studentUid));
+ const allowedExams=new Set(exams.filter(e=>e.collegeId===u.collegeId&&facultyScope(u,e.departmentId)).map(e=>e.id));const records=results.filter(r=>allowedExams.has(r.examId)&&roster.has(r.studentUid)&&Number.isFinite(r.percentage));
+ const groups=new Map();for(const r of records){const e=exams.find(x=>x.id===r.examId),key=e.subjectId||e.subjectName||e.id;const g=groups.get(key)||{subject:e.subjectName||e.title,count:0,sum:0};g.count++;g.sum+=r.percentage;groups.set(key,g);}
+ return {eligible:students.length,assessments:sheets.filter(s=>s.collegeId===u.collegeId&&facultyScope(u,s.departmentId)).length,publishedChallenges:scoped.filter(q=>q.published).length,learningCompletions:learn.filter(a=>a.status==='completed').length,reviewPending:learn.filter(a=>a.status==='submitted').length,average:records.length?Math.round(records.reduce((n,r)=>n+r.percentage,0)/records.length*100)/100:null,subjects:[...groups.values()].map(g=>({subject:g.subject,count:g.count,average:Math.round(g.sum/g.count*100)/100}))};
+}
+async function controlCentre(u){
+ role(u,'superadmin');
+ // Bounded reads keep the dashboard affordable. Mark capped samples explicitly.
+ const names=['colleges','departments','users','exams','exam_attempts','resources','email_outbox','learning_challenges','learning_attempts','marks_sheets','results'];
+ const collections=await Promise.all(names.map(name=>c(name).limit(2001).get().then(rows)));const data=Object.fromEntries(names.map((n,i)=>[n,collections[i].slice(0,2000)]));
+ const capped=names.filter((n,i)=>collections[i].length>2000),activeUsers=data.users.filter(p=>p.active===true&&!p.deletionPending);
+ const stats={colleges:data.colleges.length,departments:data.departments.length,students:activeUsers.filter(p=>p.role==='student').length,faculty:activeUsers.filter(p=>p.role==='faculty').length,publishedExams:data.exams.filter(e=>e.status==='published').length,activeAttempts:data.exam_attempts.filter(a=>a.status==='active'&&a.deadline>now()).length,resources:data.resources.filter(r=>r.type!=='app'&&r.status==='published').length,appReleases:data.resources.filter(r=>r.type==='app'&&r.status==='published').length,emailPending:data.email_outbox.filter(e=>e.status==='pending').length,emailSent:data.email_outbox.filter(e=>e.status==='sent').length,emailFailed:data.email_outbox.filter(e=>e.status==='failed').length,learningChallenges:data.learning_challenges.filter(q=>q.published).length,learningCompletions:data.learning_attempts.filter(a=>a.status==='completed').length,marksSheets:data.marks_sheets.length};
+ const released=new Map(data.exams.filter(e=>e.resultsPublished===true).map(e=>[e.id,e])), averages=new Map();
+ for(const r of data.results){const e=released.get(r.examId);if(!e||r.ownerUid!==e.ownerUid||!Number.isFinite(r.percentage))continue;const key=e.collegeId+':'+e.departmentId,g=averages.get(key)||{sum:0,count:0};g.sum+=r.percentage;g.count++;averages.set(key,g);}
+ return {stats,capped,colleges:data.colleges.map(({id,name})=>({id,name:name||id})),departments:data.departments.map(d=>{const g=averages.get(d.collegeId+':'+d.id);return {id:d.id,name:d.name||d.id,collegeId:d.collegeId,students:activeUsers.filter(p=>p.role==='student'&&p.departmentId===d.id&&p.collegeId===d.collegeId).length,faculty:activeUsers.filter(p=>p.role==='faculty'&&p.collegeId===d.collegeId&&assignedDepartmentIds(p).includes(d.id)).length,publishedExams:data.exams.filter(e=>e.departmentId===d.id&&e.collegeId===d.collegeId&&e.status==='published').length,average:g?Math.round(g.sum/g.count*100)/100:null,resultCount:g?.count||0};})};
+}
+
 const actions = {
+    learningList,learningCreate,learningVisibility,learningSubmit,learningReviews,learningReview,learningSummary,skillPassport,facultyInsights,controlCentre,
 
     list,
     master,
@@ -4088,6 +4428,8 @@ const actions = {
     updateUser,
 
     assignFacultyBranches,
+    myProfile, saveMyProfile,
+    changeInitialPassword, requirePasswordChange, resourceDraft, resourceList, resourcePublish, resourceHide, marksOverview, marksImport, marksVisibility, performance, deleteFaculty, emailStatus, emailRetry,
 
     deleteStudent,
 
@@ -4268,11 +4610,9 @@ exports.ttepApi = onCall({
         );
 
         stage = data.action;
-
-        return await actions[data.action](
-            u,
-            data.payload || {}
-        );
+        need(!u.deletionPending,'Account deletion is pending.','permission-denied');
+        if(u.mustChangePassword===true && ['student','faculty'].includes(u.role))need(['changeInitialPassword','profile'].includes(data.action),'Change your temporary password first.','failed-precondition');
+        return await actions[data.action](u,data.payload || {},request);
 
     } catch (e) {
 

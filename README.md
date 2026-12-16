@@ -1,3 +1,5 @@
+> **Latest update:** See [DEPLOY-CASCADING-UPDATE.md](DEPLOY-CASCADING-UPDATE.md) for dependent dropdowns, compatibility notes, test results and the correct `ttep` codebase deployment commands.
+
 # TTEP — Techtrooper Exam Portal
 
 **Integrated React + Firebase source release, v1.0.0.** Built for independent faculty examination workspaces, institutional super administration, and secure student MCQ attempts. Capacitor-ready. This is a source release requiring installation, Firebase setup, deployment, and acceptance testing; it is not a deployed or certified production service.
@@ -104,5 +106,6 @@ Initial implementation uses bounded lists (up to 2,000 records per query), 400 a
 - `capacitor.config.json` native project identity and web directory.
 - `scripts/android-secure.mjs` optional native Android screenshot restriction patch.
 - `tests/` scoring and paper-generation tests.
-#   t t e p p o r t a l  
+#   t t e p p o r t a l 
+ 
  
