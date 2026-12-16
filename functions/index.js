@@ -4814,6 +4814,11 @@ async function learningCreate(u,d){
  need(facultyScope(u,departmentId),'Department not assigned.','permission-denied');
  const [dept,sem]=await Promise.all([get('departments',departmentId),get('semesters',semesterId)]);
  need(dept.active===true&&dept.collegeId===u.collegeId&&sem.active===true&&sem.departmentId===departmentId,'Invalid department or semester.');
+ const fields=learningContent(kind,d);
+ const ref=c('learning_challenges').doc();await ref.set({kind,...fields,ownerUid:u.uid,collegeId:u.collegeId,departmentId,semesterId,published:d.published===true,points:kind==='coding'?20:10,createdAt:now()});
+ await audit(u,'createLearningChallenge',ref.id);return {id:ref.id};
+}
+function learningContent(kind,d){
  need(['objective','code'].includes(d.mode),'Invalid challenge type.');const mode=d.mode;need(kind==='coding'||mode==='objective','Practice questions must be objective.');
  const title=str(d.title,120),topic=str(d.topic,80),prompt=str(d.prompt,6000);
  let body={};
@@ -4821,8 +4826,38 @@ async function learningCreate(u,d){
   need(Array.isArray(d.options)&&d.options.length===4,'Enter four options.');const options=d.options.map(v=>str(v,500));need(new Set(options).size===4,'Options must be distinct.');
   need(Number.isInteger(d.correct),'Select the correct option.');body={options,correct:integer(d.correct,0,3),explanation:opt(d.explanation,1500)};
  }else body={starter:opt(d.starter,6000),rubric:str(d.rubric,2000)};
- const ref=c('learning_challenges').doc();await ref.set({kind,mode,title,topic,prompt,...body,ownerUid:u.uid,collegeId:u.collegeId,departmentId,semesterId,published:d.published===true,points:kind==='coding'?20:10,createdAt:now()});
- await audit(u,'createLearningChallenge',ref.id);return {id:ref.id};
+ return {mode,title,topic,prompt,...body};
+}
+// All rows are checked before a single atomic transaction. A content fingerprint
+// makes network retries safe without changing previously awarded challenge IDs.
+async function learningBulkImport(u,d){
+ role(u,'faculty');const kind=learningKind(d.kind),departmentId=id(d.departmentId),semesterId=id(d.semesterId);
+ need(facultyScope(u,departmentId),'Department not assigned.','permission-denied');
+ need(typeof d.published==='boolean','Choose publish or draft.');
+ need(Array.isArray(d.items)&&d.items.length>=1&&d.items.length<=250,'Import 1–250 questions per file.');
+ need(Buffer.byteLength(JSON.stringify(d.items),'utf8')<=3000000,'Import content is too large. Split the workbook.');
+ const seen=new Set();const fields=d.items.map((item,i)=>{
+  const row=Number.isInteger(item?.row)&&item.row>=2&&item.row<=1048576?item.row:i+2;
+  try{
+   need(item&&typeof item==='object'&&!Array.isArray(item),'Invalid row.');
+   const value=learningContent(kind,item),key=JSON.stringify(value);
+   need(!seen.has(key),'Duplicate question in this file.');seen.add(key);return value;
+  }catch(e){if(e instanceof HttpsError)fail('Excel row '+row+': '+e.message,e.code);throw e;}
+ });
+ // Scope + normalized row content identifies an import, independent of row numbers or publish toggle.
+ const fingerprint=hash(JSON.stringify([u.uid,u.collegeId,kind,departmentId,semesterId,fields.map(x=>JSON.stringify(x)).sort()]));
+ const log=c('activity_logs').doc('learning_import_'+fingerprint);
+ return db.runTransaction(async t=>{
+  const [actor,college,dept,sem,receipt]=await Promise.all([
+   t.get(c('users').doc(u.uid)),t.get(c('colleges').doc(u.collegeId)),t.get(c('departments').doc(departmentId)),t.get(c('semesters').doc(semesterId)),t.get(log)
+  ]);
+  const p=actor.data();need(actor.exists&&p.active===true&&!p.deletionPending&&!p.mustChangePassword&&p.collegeId===u.collegeId&&facultyScope(p,departmentId),'Department not assigned or account inactive.','permission-denied');
+  need(college.exists&&college.data().active===true&&dept.exists&&dept.data().active===true&&dept.data().collegeId===u.collegeId&&sem.exists&&sem.data().active===true&&sem.data().departmentId===departmentId,'Invalid department or semester.');
+  if(receipt.exists)return {count:receipt.data().count,alreadyImported:true,published:receipt.data().published};
+  const stamp=now();for(const value of fields)t.create(c('learning_challenges').doc(),{kind,...value,ownerUid:u.uid,collegeId:u.collegeId,departmentId,semesterId,published:d.published,points:kind==='coding'?20:10,createdAt:stamp});
+  t.create(log,{actorUid:u.uid,actorName:p.name||u.uid,action:'bulkImportLearningChallenges',target:kind,departmentId,semesterId,count:fields.length,published:d.published,createdAt:stamp});
+  return {count:fields.length,alreadyImported:false,published:d.published};
+ });
 }
 async function learningVisibility(u,d){
  role(u,'faculty');const q=await owned('learning_challenges',d.id,u);need(q.collegeId===u.collegeId&&facultyScope(u,q.departmentId),'Department not assigned.','permission-denied');
@@ -4901,7 +4936,7 @@ async function controlCentre(u){
 }
 
 const actions = {
-    learningList,learningCreate,learningVisibility,learningSubmit,learningReviews,learningReview,learningSummary,skillPassport,facultyInsights,controlCentre,
+    learningList,learningCreate,learningBulkImport,learningVisibility,learningSubmit,learningReviews,learningReview,learningSummary,skillPassport,facultyInsights,controlCentre,
 
     list,
     master,

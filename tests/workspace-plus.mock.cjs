@@ -167,3 +167,37 @@ test('new library questions are graded by the server and reward points once',asy
  }
  assert.equal((await learnCall(api,'s1','learningSummary')).points,50);
 });
+
+test('bulk practice import validates all rows, publishes only to target batch and is idempotent',async()=>{
+ const {api,data}=setup();const item={...practiceInput,row:2};const second={...practiceInput,row:4,title:'Another practice',prompt:'What is 3 + 1?'};
+ const input={kind:'practice',departmentId:'bca',semesterId:'s1',published:true,items:[item,second]};
+ const imported=await learnCall(api,'f','learningBulkImport',input);assert.equal(imported.count,2);assert.equal(imported.alreadyImported,false);
+ const mine=(await learnCall(api,'f','learningList',{kind:'practice'})).challenges;assert.equal(mine.length,2);
+ const list=(await learnCall(api,'s1','learningList',{kind:'practice'})).challenges;assert.equal(list.length,252);assert.ok(list.every(q=>!('correct' in q)));assert.equal((await learnCall(api,'s3','learningList',{kind:'practice'})).challenges.length,250);
+ const again=await learnCall(api,'f','learningBulkImport',{...input,items:[second,item]});assert.equal(again.alreadyImported,true);assert.equal((await learnCall(api,'f','learningList',{kind:'practice'})).challenges.length,2);
+ assert.equal((await learnCall(api,'s1','learningSubmit',{challengeId:mine[0].id,selected:3})).points,10);
+});
+test('bulk coding supports objective and code review, draft visibility, role and batch restrictions',async()=>{
+ const {api}=setup();const input={kind:'coding',departmentId:'bca',semesterId:'s1',published:false,items:[{...practiceInput,row:2},{...codingInput,row:3}]};
+ await assert.rejects(learnCall(api,'s1','learningBulkImport',input),/Access denied/);
+ await assert.rejects(learnCall(api,'f','learningBulkImport',{...input,departmentId:'other'}),/Department not assigned/);
+ await assert.rejects(learnCall(api,'f','learningBulkImport',{...input,semesterId:'s2'}),/Invalid department or semester/);
+ assert.equal((await learnCall(api,'f','learningBulkImport',input)).count,2);
+ assert.equal((await learnCall(api,'s1','learningList',{kind:'coding'})).challenges.length,250);
+ const mine=(await learnCall(api,'f','learningList',{kind:'coding'})).challenges;assert.equal(mine.length,2);
+ for(const q of mine)await learnCall(api,'f','learningVisibility',{id:q.id,published:true});
+ const visible=(await learnCall(api,'s1','learningList',{kind:'coding'})).challenges;assert.equal(visible.length,252);
+ const q=mine.find(q=>q.mode==='code');assert.equal((await learnCall(api,'s1','learningSubmit',{challengeId:q.id,code:'print(1)'})).status,'submitted');
+ assert.equal((await learnCall(api,'f','learningReviews',{challengeId:q.id})).length,1);
+});
+test('bulk import rejects invalid and duplicate rows without writing any challenges',async()=>{
+ const {api,data}=setup();const input={kind:'practice',departmentId:'bca',semesterId:'s1',published:true,items:[{...practiceInput,row:2},{...practiceInput,row:7,title:'Wrong answer',correct:4}]};
+ await assert.rejects(learnCall(api,'f','learningBulkImport',input),/Excel row 7/);
+ await assert.rejects(learnCall(api,'f','learningBulkImport',{...input,items:[practiceInput,practiceInput]}),/Duplicate question/);
+ await assert.rejects(learnCall(api,'f','learningBulkImport',{...input,items:[codingInput]}),/Practice questions must be objective/);
+ await assert.rejects(learnCall(api,'f','learningBulkImport',{...input,items:Array(251).fill(practiceInput)}),/250 questions/);
+ assert.equal([...data.keys()].filter(k=>k.startsWith('ttep_learning_challenges/')).length,0);
+});
+test('a full 250-row practice import preserves the built-in library and per-row scoring',async()=>{
+ const {api}=setup();const items=Array.from({length:250},(_,i)=>({...practiceInput,row:i+2,title:'Batch question '+(i+1),prompt:'Question '+(i+1)}));const response=await learnCall(api,'f','learningBulkImport',{kind:'practice',departmentId:'bca',semesterId:'s1',published:true,items});assert.equal(response.count,250);const list=(await learnCall(api,'s1','learningList',{kind:'practice'})).challenges;assert.equal(list.length,500);assert.equal(list.filter(q=>q.builtin===true).length,250);assert.equal(list.filter(q=>!q.builtin).length,250);
+});
